@@ -11,7 +11,9 @@ rebased), so a receiver cloned from this fork updates from the page (Setup
 Settings -> Update) as one cloned from KrakenRF does.
 
 Every file changed here says so where it was changed ("Changed in the
-Dreikor17 fork" / "added in the Dreikor17 fork").
+Dreikor17 fork" / "added in the Dreikor17 fork"), except fixes meant for
+KrakenRF, which are written as their pull request will carry them and listed
+under *Fixes for KrakenRF* below.
 
 ## Additions
 
@@ -19,3 +21,12 @@ Dreikor17 fork" / "added in the Dreikor17 fork").
 |---|---|---|---|
 | 2026-11-29 | MUSIC DoA: a **Template** switch - the 3D-printed spacing template's slots in a dropdown in place of the Radius box, and the best slot for the highest VFO with a Use button | `kraken_doa_v2/kraken_doa.html`, `kraken_doa_v2/src/settings_store.cpp` | `kraken_doa_v2/docs/dev/array-template.md` |
 | 2026-11-29 | **USB GPS on Windows**: with Location = KrakenPi GPS the receiver runs a GPS bridge (a USB GPS's NMEA served as gpsd on 127.0.0.1:2947, in a "KrakenSDR GPS" window); Station Information's Device line shows it, with a port / baud picker when auto-detection fails (`GPS_DEVICE:`). "Mobile App" is labelled "not implemented yet" (the receiver takes no position from the phone app). `gps.bat` runs the bridge by hand | `kraken_doa_v2/src/gps_bridge.cpp`, `include/gps_bridge.hpp`, `src/control_handler.cpp`, `src/settings_store.cpp`, `src/message_builders.cpp`, `src/main.cpp`, `Makefile`, `.gitignore`, `kraken_doa.html`; `windows/gps_bridge.ps1`, `windows/package.sh`, `gps.bat`, `WINDOWS.md` | `kraken_doa_v2/docs/dev/gps-bridge.md` |
+
+## Fixes for KrakenRF
+
+Bugs found in KrakenRF's code, fixed on a branch of their `main` (for a pull
+request to krakenrf/krakensdr_suite) and merged here meanwhile.
+
+| Since | What | Files | Branch | Pull request |
+|---|---|---|---|---|
+| 2026-11-29 | **DoA plot trails**: `PolarPlot.drawBg()` cleared the bitmap's size under `fit()`'s 250-unit scale, so a plot under 250 px (a narrow pane, DoA + Map "Both") kept old lobes along its right and bottom edges; it clears 250 x 250 now | `kraken_doa_v2/kraken_doa.html`, `kraken_doa_v2/docs/dev/map.md` | `fix/doa-polar-clear` | not opened yet (being tested) |
