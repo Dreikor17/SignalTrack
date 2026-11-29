@@ -88,7 +88,14 @@ folder (index: `README.md` here, or the table in `kraken_doa_v2/CLAUDE.md`);
   The plots are drawn at the size shown: `PolarPlot.fit()` /
   `ElevationPlot.fit()` (from a ResizeObserver per display) set the bitmap
   to the canvas's size on screen x devicePixelRatio and scale the drawing
-  code's fixed 250-unit space with a transform, so a large plot is sharp. The calibration greying applies to `.doa-content` only.
+  code's fixed 250-unit space with a transform, so a large plot is sharp.
+  Everything drawn under that transform is in units - also the clear:
+  `PolarPlot.drawBg()` cleared and filled `this.c.width` x `this.c.height`
+  (the bitmap's pixels), which under the scale of a plot smaller than 250 px
+  (a narrow pane, DoA + Map "Both") covers only its top-left part - the last
+  frame's lobes stayed along the right and bottom edges (2026-11-29: 43 % of
+  a 180 px plot, 61 % at 120 px, 65 % at 80 px kept the old frame; 0 % at
+  250 px and over). It clears 250 x 250 now: nothing left at 80 - 500 px. The calibration greying applies to `.doa-content` only.
   localStorage `kraken_map` {on, pane, tab, w, layer, z, mx, my, trails} (the
   provider: `kraken_map_prov`, below); first
   open centres on the station (else the world) and fits the first markers

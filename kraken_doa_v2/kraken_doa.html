@@ -7639,10 +7639,14 @@ class PolarPlot {
 
   drawBg() {
     const ctx=this.ctx,cx=this.cx,cy=this.cy,r=this.r;
-    ctx.clearRect(0,0,this.c.width,this.c.height);
+    // In drawing units (250 x 250 - fit() scales them to the bitmap): the
+    // bitmap's own size (this.c.width) is too small a rectangle under that
+    // scale once the plot is under 250 px, and the last frame's lobes stayed
+    // along the right and bottom edges (a narrow pane, DoA + Map "Both")
+    ctx.clearRect(0,0,250,250);
     // Dark theme colors
     ctx.fillStyle='#171c23';
-    ctx.fillRect(0,0,this.c.width,this.c.height);
+    ctx.fillRect(0,0,250,250);
     ctx.strokeStyle='#333b46';
     ctx.lineWidth=1;
 
