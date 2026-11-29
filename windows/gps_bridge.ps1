@@ -13,15 +13,21 @@
 #   gps.bat -Port COM5          that port (-Baud 9600 to skip the speed search)
 #   gps.bat -List               show the COM ports and stop
 #   gps.bat -Replay file.nmea   play a recorded NMEA file instead of a GPS (tests)
+#   gps.bat -Stop               stop a running bridge
 #
-# Leave its window open while kraken_doa runs; kraken_doa connects by itself
-# (it retries every few seconds). Ctrl+C stops it.
+# run.bat starts it by itself (-Auto: minimized; quiet when a bridge already
+# runs; KRAKEN_NO_GPS=1 skips it) and run.bat stop stops it. The port and speed
+# that worked are remembered (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and
+# tried first. A GPS unplugged while it runs is waited for on the same port.
+# kraken_doa connects by itself (it retries every few seconds). Ctrl+C stops it.
 param(
     [string]$Port = '',
     [int]$Baud = 0,
     [int]$ListenPort = 2947,
     [string]$Replay = '',
-    [switch]$List
+    [switch]$List,
+    [switch]$Auto,
+    [switch]$Stop
 )
 $ErrorActionPreference = 'Stop'
 $Inv = [Globalization.CultureInfo]::InvariantCulture   # JSON and NMEA use '.' whatever Windows' language
@@ -72,11 +78,39 @@ function Test-Nmea([string]$p, [int]$b) {
     finally { if ($sp) { try { $sp.Close() } catch { } } }
 }
 
+# -Stop: every other running bridge (run.bat stop)
+if ($Stop) {
+    $n = 0
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'gps_bridge\.ps1' -and $_.CommandLine -notmatch '-Stop' } |
+        ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $n++ } catch { } }
+    if ($n) { Say "GPS bridge stopped." }
+    exit 0
+}
+
+# The port that worked last time (tried first, so a restart doesn't search)
+$MemDir = Join-Path $env:LOCALAPPDATA 'KrakenSDR'
+$MemFile = Join-Path $MemDir 'gps_bridge.json'
+$mem = $null
+try { if (Test-Path -LiteralPath $MemFile) { $mem = Get-Content -LiteralPath $MemFile -Raw | ConvertFrom-Json } } catch { $mem = $null }
+
 $ports = @(Get-ComPorts)
 if ($List) {
     if (-not $ports) { Say 'No COM ports.' }
     $ports | ForEach-Object { Say ("  {0,-6} {1}{2}" -f $_.Port, $_.Name, $(if ($_.LooksGps) { '   (looks like a GPS)' } else { '' })) }
+    if ($mem -and $mem.Port) { Say "  (last used: $($mem.Port) at $($mem.Baud) baud)" }
     exit 0
+}
+
+# The gpsd port before the COM ports: when it is taken, a bridge (or another gpsd) already
+# serves kraken_doa, and probing the COM ports would only fight it for the GPS
+try {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $ListenPort)
+    $listener.Start()
+} catch {
+    if ($Auto) { exit 0 }
+    Say "Error: can't listen on 127.0.0.1:$ListenPort - is the GPS bridge already running (its window), or another GPS program?"
+    exit 1
 }
 
 # --- the source: a GPS, or a recording ----------------------------------------
@@ -90,9 +124,17 @@ if ($Replay) {
     $bauds = if ($Baud -gt 0) { @($Baud) } else { @(9600, 4800, 38400, 115200) }
     $try = if ($Port) { @($ports | Where-Object { $_.Port -eq $Port }) } else { @($ports | Sort-Object { -not $_.LooksGps }, Port) }
     if ($Port -and -not $try) { $try = @([pscustomobject]@{ Port = $Port; Name = $Port; LooksGps = $true }) }
+    # last time's port first, at last time's speed first
+    if (-not $Port -and $mem -and $mem.Port -and ($try | Where-Object { $_.Port -eq $mem.Port })) {
+        $try = @($try | Where-Object { $_.Port -eq $mem.Port }) + @($try | Where-Object { $_.Port -ne $mem.Port })
+    }
     if (-not $try) { Say 'Error: no COM port - is the GPS plugged in? (gps.bat -List shows the ports)'; exit 1 }
     foreach ($c in $try) {
-        foreach ($b in $bauds) {
+        $order = $bauds
+        if ($Baud -le 0 -and $mem -and $c.Port -eq $mem.Port -and [int]$mem.Baud -gt 0) {
+            $order = @([int]$mem.Baud) + @($bauds | Where-Object { $_ -ne [int]$mem.Baud })
+        }
+        foreach ($b in $order) {
             Say "    $($c.Port) at $b ... ($($c.Name))"
             if (Test-Nmea $c.Port $b) { $srcName = $c.Port; $Baud = $b; break }
         }
@@ -104,16 +146,13 @@ if ($Replay) {
     }
     $src = Open-Port $srcName $Baud
     Say "==> GPS on $srcName at $Baud baud"
+    try {
+        New-Item -ItemType Directory -Force $MemDir | Out-Null
+        (@{ Port = $srcName; Baud = $Baud } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $MemFile -Encoding ascii
+    } catch { }
 }
 
-# --- the gpsd stand-in --------------------------------------------------------
-try {
-    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $ListenPort)
-    $listener.Start()
-} catch {
-    Say "Error: can't listen on 127.0.0.1:$ListenPort - is another GPS program (or a second copy of this) using it?"
-    exit 1
-}
+# --- the gpsd stand-in (listening since the start) -----------------------------
 Say "==> Serving it as gpsd on 127.0.0.1:$ListenPort - leave this window open (Ctrl+C stops)"
 
 $clients = New-Object System.Collections.ArrayList
@@ -206,6 +245,7 @@ function Emit-Fix {
 # --- the loop -----------------------------------------------------------------
 $pending = ''
 $script:ri = 0
+$retryAt = [DateTime]::UtcNow
 try {
     while ($true) {
         while ($listener.Pending()) {
@@ -234,14 +274,26 @@ try {
                     Handle-Sentence $s
                 } until ($s -match '^\$G.RMC,')
             }
-        } else {
-            if ($src.BytesToRead -gt 0) {
-                $pending += $src.ReadExisting()
-                $parts = $pending -split "`n"
-                $pending = $parts[-1]
-                for ($i = 0; $i -lt $parts.Count - 1; $i++) { Handle-Sentence $parts[$i] }
-                if ($pending.Length -gt 4096) { $pending = '' }
+        } elseif ($src) {
+            try {
+                if ($src.BytesToRead -gt 0) {
+                    $pending += $src.ReadExisting()
+                    $parts = $pending -split "`n"
+                    $pending = $parts[-1]
+                    for ($i = 0; $i -lt $parts.Count - 1; $i++) { Handle-Sentence $parts[$i] }
+                    if ($pending.Length -gt 4096) { $pending = '' }
+                }
+            } catch {
+                # unplugged (a bumped cable): tell kraken_doa there is no fix, wait for the same port
+                try { $src.Close() } catch { }
+                $src = $null; $pending = ''
+                $st.Mode = 1; $st.Used = 0; Emit-Fix
+                Say "    GPS on $srcName lost - waiting for it to come back"
+                $retryAt = [DateTime]::UtcNow
             }
+        } elseif (([DateTime]::UtcNow - $retryAt).TotalSeconds -ge 2) {
+            $retryAt = [DateTime]::UtcNow
+            try { $src = Open-Port $srcName $Baud; Say "    GPS on $srcName back" } catch { $src = $null }
         }
         Start-Sleep -Milliseconds 50
     }
