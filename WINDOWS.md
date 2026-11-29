@@ -156,6 +156,11 @@ librtlsdr fork and its tools, libusb). Pass the folder on with the package
 - **Wideband variant**: the moRFeus LO is driven through Windows' HID driver.
 - **GPS**: the client reads gpsd's JSON protocol (port 2947) as on Linux; on
   Windows that needs a gpsd-compatible server, otherwise use a static location.
+  Changed in the Dreikor17 fork (2026-11-29): `gps.bat` is one - plug in the
+  USB GPS and double-click it (or `gps.bat -Port COM5`, `gps.bat -List`);
+  it finds the COM port that sends NMEA and serves it as gpsd on
+  127.0.0.1:2947 while its window is open, and the client connects by
+  itself (`windows/gps_bridge.ps1`, nothing to install).
 - **Python** (the AI assistant, Debug Playback's test transmissions): Python 3
   from python.org (found through its `py` launcher) or the Microsoft Store.
   The test transmissions need numpy + scipy: `py -m pip install numpy scipy`.

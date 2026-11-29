@@ -78,6 +78,22 @@ its mark: chord `2 r sin(pi/5) = c / (2 f)`, so `r = c / (4 f sin(pi/5))`.
   `decimator_info` arrives (a VFO moved, added or removed). The dropdown is
   rebuilt only when its options changed and never while it has the focus.
 
+## Fixed after the first field test (2026-11-29)
+
+- **Use did nothing on a live receiver.** `tplRender()` runs on every
+  spectrum frame (`specHeaderSync` -> `updateFreqDisplay` ->
+  `updateSpacingFactor`), and it rewrote the note's `innerHTML` each time,
+  so the Use button was replaced several times a second - between the press
+  and the release of a click, which then never fired. The Docker test
+  receiver streams no frames, so it worked there. The note is now written
+  only when its HTML changed (`setAdv`, the text kept in `data-html`); the
+  dropdown already was (`data-opts`). Check: 30 calls a second of
+  `updateFreqDisplay`, the button the same element across frames, a mouse
+  click on Use sets the radius and sends `RADIUS:`.
+- **"50 mm" in the dropdown read as a choice.** A radius that is no slot
+  (the suite's default 50 mm) now shows as a disabled "Pick a slot", the
+  radius in its title.
+
 ## The setting
 
 `UI:ARRAY_TEMPLATE:0|1` through the receiver's generic `UI:` path

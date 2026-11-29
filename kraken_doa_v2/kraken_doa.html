@@ -786,6 +786,12 @@ body.help-mode .help-banner{display:flex}
    fallback here, has no bold, and Safari's synthesized bold came out smeared
    and too thick; 600 = Consolas' / DejaVu Sans Mono's bold elsewhere */
 .freq-selector {display:flex;align-items:center;background:var(--s0);border:1px solid var(--l1);border-radius:4px;padding:4px 8px;user-select:none}
+/* Changed in the Dreikor17 fork (2026-11-29): the centre frequency typed in - the box takes the digits'
+   place while typing (#tb-freq.typing; FREQ TYPE-IN script) */
+.freq-type {display:none;width:150px;height:50px;box-sizing:border-box;font-family:'Consolas',ui-monospace,'Menlo','Monaco','Courier New',monospace;font-size:24px;font-weight:600;color:var(--ac-t)}
+#tb-freq .freq-type-ed {margin-left:4px;flex:none}
+#tb-freq.typing .freq-selector, #tb-freq.typing .freq-type-ed {display:none}
+#tb-freq.typing .freq-type {display:inline-block}
 .freq-digit {
   font-family:'Consolas',ui-monospace,'Menlo','Monaco','Courier New',monospace;
   font-size:28px;
@@ -3968,6 +3974,11 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
           <div class="freq-digit" data-pos="0"><span class="hover-upper"></span><span class="hover-lower"></span>0</div>
           <span class="freq-label">MHz</span>
         </div>
+        <!-- Changed in the Dreikor17 fork (2026-11-29): the centre frequency typed in (FREQ TYPE-IN script) -->
+        <input type="text" class="freq-type" id="freq-type" inputmode="decimal" autocomplete="off" spellcheck="false"
+               aria-label="Centre frequency in MHz" title="The frequency in MHz: Enter tunes, Escape keeps the old one"
+               onkeydown="freqTypeKey(event)" onblur="freqTypeEnd()">
+        <button type="button" class="btn sm freq-type-ed" id="freq-type-ed" onclick="freqTypeStart()" title="Type the frequency"><svg class="ic" aria-hidden="true"><use href="#i-edit"/></svg></button>
       </div>
       <!-- Sweep mode (SWEEP MODE in the script): the range in place of the frequency - Start and Stop,
            digits like the frequency's (to 1 kHz; swpRangeInit builds them) -, then the tuners that take
@@ -9993,6 +10004,55 @@ function initFreqSelector() {
   });
 }
 
+// ============================================================================
+// FREQ TYPE-IN (added in the Dreikor17 fork, 2026-11-29)
+// ----------------------------------------------------------------------------
+// The top bar's centre frequency typed in: the digits only step by click and
+// wheel, which is slow for a jump to another band. ✎ swaps a text box in for
+// the digits (#tb-freq.typing); Enter (or leaving the box) tunes, Escape keeps
+// the old frequency. tuneCentreTo() is the digits' own path (changeFreqDigit):
+// shown at once, the echo held off 500 ms, the VFO cards refreshed, then
+// sendFreqChange (FREQ / WIDEBAND_FREQ, the Windows retune hold). A VFO typed
+// outside the band the receiver takes in uses it too (handleActualFreqInput).
+// ============================================================================
+let freqTypeCancel = false;
+function tuneCentreTo(mhz) {
+  const f = Math.round(Math.max(FREQ_MIN, Math.min(FREQ_MAX, mhz)) * 1000) / 1000;
+  freqUserChanging = true;
+  if (freqUserChangeTimeout) clearTimeout(freqUserChangeTimeout);
+  freqUserChangeTimeout = setTimeout(() => { freqUserChanging = false; }, 500);
+  currentCenterFreq = f;
+  updateFreqDisplay(f, true);
+  decimatorInfo.forEach(dec => refreshDecimatorPanelItem(dec.id));
+  sendFreqChange(f);
+  return f;
+}
+function freqTypeStart() {
+  const g = $id('tb-freq'), inp = $id('freq-type');
+  if (!g || !inp) return;
+  freqTypeCancel = false;
+  inp.value = currentCenterFreq.toFixed(3);
+  // as wide as the digits it stands in for, so the rest of the top bar doesn't move
+  const sel = $id('freq-selector');
+  if (sel && sel.offsetWidth) inp.style.width = sel.offsetWidth + 'px';
+  g.classList.add('typing');
+  inp.focus();
+  inp.select();
+}
+function freqTypeKey(e) {
+  if (e.key === 'Enter') { e.preventDefault(); e.target.blur(); }
+  else if (e.key === 'Escape') { e.preventDefault(); freqTypeCancel = true; e.target.blur(); }
+}
+function freqTypeEnd() {
+  const g = $id('tb-freq'), inp = $id('freq-type');
+  if (!g || !inp || !g.classList.contains('typing')) return;
+  g.classList.remove('typing');
+  if (freqTypeCancel) return;
+  const f = parseFloat(String(inp.value).trim().replace(',', '.'));
+  if (!Number.isFinite(f) || Math.abs(f - currentCenterFreq) < 0.0005) return;
+  tuneCentreTo(f);   // clamped to the receiver's range, as the digits are
+}
+
 // Windows receiver: a retune takes ~0.45 s there, and heimdall skips a
 // retune that a newer one replaces - after a drag the frames can still show
 // a frequency left behind for up to a second. The digits / centre don't take
@@ -10709,12 +10769,17 @@ function tplRender(force) {
   row.style.display = fits ? '' : 'none';
   arrRow.style.display = on ? 'none' : '';
   slotRow.style.display = on ? '' : 'none';
-  if (!on) { adv.innerHTML = ''; return; }
+  // The note is written only when it changed: this runs on every spectrum frame (updateFreqDisplay ->
+  // updateSpacingFactor), and rewriting it each time replaced the Use button between the press and
+  // the release of a click - the click never landed (found on a live receiver 2026-11-29)
+  const setAdv = (html) => { if (adv.dataset.html !== html) { adv.innerHTML = html; adv.dataset.html = html; } };
+  if (!on) { setAdv(''); return; }
 
   const r = parseFloat($id('arr').value);
   const cur = Number.isFinite(r) ? tplSlotFor(r) : null;
+  // A radius that is no slot (the suite's default 50 mm, a typed one): the operator picks where the mounts are
   let opts = cur === null
-    ? `<option value="" selected title="Not a slot of the template">${Number.isFinite(r) ? r : '-'} mm</option>` : '';
+    ? `<option value="" selected disabled title="The radius (${Number.isFinite(r) ? r : '-'} mm) is not a slot of the template">Pick a slot</option>` : '';
   opts += TPL_MARKS_MHZ.map(m =>
     `<option value="${m}"${m === cur ? ' selected' : ''} title="Radius ${tplRadiusMm(m).toFixed(1)} mm">${m} MHz</option>`).join('');
   // Rebuilt only when it changed, and never under an open dropdown
@@ -10724,20 +10789,20 @@ function tplRender(force) {
   const fTxt = top.f.toFixed(3) + ' MHz';
   const from = top.id === null ? 'Centre frequency (no VFO)' : `Highest VFO: D${top.id}`;
   if (best === null) {
-    adv.innerHTML = `<span style="color:#fb8d85" title="${from}, ${fTxt}. The smallest slot is good to ${TPL_MARKS_MHZ[0]} MHz">` +
-                    `${icon('warn', 't')}<span>No slot fits ${fTxt}</span></span>`;
+    setAdv(`<span style="color:#fb8d85" title="${from}, ${fTxt}. The smallest slot is good to ${TPL_MARKS_MHZ[0]} MHz">` +
+           `${icon('warn', 't')}<span>No slot fits ${fTxt}</span></span>`);
     return;
   }
   const why = `${from}, ${fTxt}. Best: the widest slot marked at or above it - wider spacing gives sharper bearings, up to half a wavelength between antennas`;
   if (cur === best) {
-    adv.innerHTML = `<span style="color:#40ae67" title="${why}">Best slot for ${fTxt}</span>`;
+    setAdv(`<span style="color:#40ae67" title="${why}">Best slot for ${fTxt}</span>`);
     return;
   }
   // A slot marked below the frequency is aliased (bearings can point the wrong way); one marked higher than the
   // best is narrower, so it works with blunter bearings; a radius that is no slot gets the amber note too
   const colour = cur !== null && cur < top.f ? '#fb8d85' : '#e3a842';
-  adv.innerHTML = `<span style="color:${colour}" title="${why}">Best for ${fTxt}: ${best} MHz</span> ` +
-                  `<button type="button" class="btn sm" onclick="tplPick(${best})" title="Sets the radius of the ${best} MHz slot - move the mounts there first">Use</button>`;
+  setAdv(`<span style="color:${colour}" title="${why}">Best for ${fTxt}: ${best} MHz</span> ` +
+         `<button type="button" class="btn sm" onclick="tplPick(${best})" title="Sets the radius of the ${best} MHz slot - move the mounts there first">Use</button>`);
 }
 
 // UCA element ordering: antenna rings are wired CLOCKWISE (ANT0 on +x, ANT1
@@ -11997,6 +12062,22 @@ function handleActualFreqInput(decimatorId, inputValue, focusValue) {
   // Account for edge clipping - visible bandwidth is reduced by currentEdgeClip
   const bw = decBwMhz(dec);
   const maxOffset = maxOffsetHz(bw);
+
+  // Changed in the Dreikor17 fork (2026-11-29): a frequency outside the band the receiver takes in
+  // retunes the receiver to it, the VFO in the middle (FREQ TYPE-IN). It was clamped to the band's
+  // edge, which on a live receiver read as "the typed frequency was not taken". Not in wideband scan
+  // mode (its own tuning), nor outside the receiver's range (clamped below as before)
+  if (Math.abs(desiredOffsetHz) > maxOffset && !widebandEnabled && inputFreqMhz >= FREQ_MIN && inputFreqMhz <= FREQ_MAX) {
+    const centre = tuneCentreTo(inputFreqMhz);
+    const offHz = Math.round((inputFreqMhz - centre) * 1e6);   // the kHz the centre was rounded to
+    setDecimatorFreq(decimatorId, offHz / 1000);
+    dec.freq_offset_hz = offHz;
+    const el = $id('dec-actual-freq-' + decimatorId);
+    if (el) el.value = (centre + offHz / 1e6).toFixed(6);
+    refreshDecimatorPanelItem(decimatorId);
+    drawBox();
+    return;
+  }
 
   // Clamp to valid range
   const clampedOffsetHz = Math.max(-maxOffset, Math.min(maxOffset, desiredOffsetHz));
