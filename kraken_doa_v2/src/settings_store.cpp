@@ -254,6 +254,11 @@ bool write_file_atomic(const char* path, const std::string& data) {
         {"waterfall_min_db",         "UI:WF_MIN:",                VType::NUMBER, "-10"},
         {"waterfall_max_db",         "UI:WF_MAX:",                VType::NUMBER, "50"},
         {"waterfall_autorange",      "UI:WF_AUTO:",               VType::BOOL,   "1"},
+        // Changed in the Dreikor17 fork (2026-11-29): the MUSIC DoA box's
+        // 3D-printed template switch - a slot dropdown in place of the Radius
+        // box (docs/dev/array-template.md). Which control is shown only; the
+        // radius stays RADIUS:
+        {"array_template",           "UI:ARRAY_TEMPLATE:",        VType::BOOL,   "0"},
     };
 
     map<string, string> g_store;   // JSON key -> value in command-suffix form

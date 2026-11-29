@@ -3051,11 +3051,22 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
         </div>
         <div class="tp" id="ucp">
           <div class="array-diagram" id="uca-diagram"></div>
-          <div class="ctrl-row">
+          <!-- Changed in the Dreikor17 fork (2026-11-29): the 3D-printed template's slots in place of the
+               Radius box (3D-PRINTED TEMPLATE script block, docs/dev/array-template.md) -->
+          <div class="ctrl-row" id="tpl-row">
+            <label for="tpl-cb">Template<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">The 3D-printed KrakenSDR spacing template: its slots for the five magnetic mounts are marked with the highest frequency each one suits (1800, 1100, 800, 600, 500, 450 and 400 MHz). On: pick the slot the mounts are in and the radius is set from it - a slot puts neighbouring antennas half a wavelength apart at its mark. The best slot is the widest one marked at or above the highest VFO frequency: wider spacing gives sharper bearings, up to that limit. Use sets the best slot's radius - move the mounts first. Five antennas only. The same for every browser on this receiver.</span></span></label>
+            <input type="checkbox" class="sw" id="tpl-cb" onchange="tplSet(this.checked)">
+          </div>
+          <div class="ctrl-row" id="arr-row">
             <label>Radius</label>
             <input type="number" id="arr" value="50" min="10" step="1" style="width:60px" oninput="sar()" onchange="sar()">
             <span class="u">mm</span>
           </div>
+          <div class="ctrl-row" id="tpl-slot-row" style="display:none">
+            <label for="tpl-slot">Slot</label>
+            <select id="tpl-slot" onchange="tplPick(this.value)" style="flex:1" title="The slot the mounts are in, by the frequency marked on the template"></select>
+          </div>
+          <div id="tpl-advice" class="sb-note"></div>
           <div id="uca-spacing-factor" class="sb-note"></div>
         </div>
         <div class="tp hide" id="wbp">
@@ -5065,6 +5076,12 @@ let ws,fftPlot,audioEngine,activeChannel=0,currentAveraging=85,
 // the latest type 9 frame, the receiver's {"bin_doa"} state. Up here: the
 // spectrum's draw hook, the waterfall and the DoA plots read them
 let binDoaOn = false, binDoaFrame = null, binDoaState = null;
+// 3D-printed template (see 3D-PRINTED TEMPLATE below; Dreikor17 fork): the slot dropdown
+// shown in place of the Radius box (UI:ARRAY_TEMPLATE:), and the template's slots: the frequency
+// marked on each, for the five-element circle. Up here: updateSpacingFactor reads them
+let tplOn = false;
+const TPL_MARKS_MHZ = [1800, 1100, 800, 600, 500, 450, 400];
+const TPL_ELEMENTS = 5;
 // Signal ID (see SIGNAL ID below): the receiver's {"sigclass"} state (null =
 // none yet) and when it came, whether one came on this connection; per
 // browser (localStorage kraken_sigclass): the least confidence shown, the
@@ -8440,6 +8457,7 @@ function applyUiSetting(rest) {
       setDoaConvention(val);  // updates all plots; send() is suppressed here
       break;
     }
+    case 'ARRAY_TEMPLATE': tplApply(val === '1'); break;   // 3D-printed template (Dreikor17 fork)
   }
 }
 
@@ -10612,6 +10630,114 @@ function updateSpacingFactor() {
     if (apV > 0) html += `<br>Elevation resolution ~${Math.min(90, (wavelength / apV) * (180 / Math.PI) / 10).toFixed(1)}°`;
     layEl.innerHTML = html;
   } else if (layEl) layEl.innerHTML = '';
+
+  tplRender();   // the template's slot and best slot follow the radius, the frequency and the antennas
+}
+
+// ============================================================================
+// 3D-PRINTED TEMPLATE (added in the Dreikor17 fork, 2026-11-29;
+// docs/dev/array-template.md)
+// ----------------------------------------------------------------------------
+// The KrakenSDR spacing template's slots for the five magnetic mounts, marked
+// with the highest frequency each one suits. A slot's radius puts neighbouring
+// antennas of the five-element circle half a wavelength apart at its mark:
+// chord 2 r sin(pi/5) = c / (2 f). Rounded DOWN to 0.1 mm, so the spacing note
+// never reads over 0.5 lambda at the mark itself. Computed from the marks, not
+// measured off a template; the read-back's 1 mm window takes a measured radius.
+// The radius stays the one setting (RADIUS:): the slot is read back from it
+// (within 1 mm), never stored next to it, so the two can't disagree. The
+// switch (UI:ARRAY_TEMPLATE:, the same on every browser) only picks the
+// control. Use never moves anything by itself - only the operator at the array
+// knows where the mounts are.
+// ============================================================================
+// (TPL_MARKS_MHZ, TPL_ELEMENTS and tplOn are in the globals block)
+function tplRadiusMm(markMhz) {
+  return Math.floor(299792458 / (markMhz * 1e6) / (4 * Math.sin(Math.PI / TPL_ELEMENTS)) * 1e4) / 10;
+}
+// The slot a radius (mm) is, or null
+function tplSlotFor(radiusMm) {
+  let best = null, bestErr = 1.0;
+  for (const m of TPL_MARKS_MHZ) {
+    const e = Math.abs(tplRadiusMm(m) - radiusMm);
+    if (e <= bestErr) { best = m; bestErr = e; }
+  }
+  return best;
+}
+// The widest slot still unambiguous at mhz: the smallest mark at or above it
+// (all fit below 400 MHz - the widest, 400, is best); null above 1800 MHz
+function tplBestFor(mhz) {
+  let best = null;
+  for (const m of TPL_MARKS_MHZ) if (m >= mhz && (best === null || m < best)) best = m;
+  return best;
+}
+// The highest VFO frequency (every VFO gets its own DoA, so the slot must suit
+// all of them); the centre frequency while there is no VFO
+function tplTopFreq() {
+  let top = null;
+  for (const d of (decimatorInfo || [])) {
+    const f = vfoCenterMhz(d) + (d.freq_offset_hz || 0) / 1e6;
+    if (f > 0 && (!top || f > top.f)) top = { f, id: d.id };
+  }
+  return top || { f: currentCenterFreq, id: null };
+}
+function tplSet(on) {
+  tplApply(on);
+  sendUI('ARRAY_TEMPLATE', on ? 1 : 0);   // suppressed while a remote change is applied
+}
+function tplApply(on) {
+  tplOn = !!on;
+  const cb = $id('tpl-cb');
+  if (cb && cb.checked !== tplOn) cb.checked = tplOn;
+  tplRender();
+}
+// A slot picked in the dropdown, or Use: that slot's radius through the Radius
+// box's own path (diagram, spacing note, the debounced RADIUS:)
+function tplPick(mark) {
+  const m = parseInt(mark, 10);
+  if (!TPL_MARKS_MHZ.includes(m)) return;
+  $id('arr').value = tplRadiusMm(m);
+  sar();
+  tplRender(true);   // the dropdown still has the focus after a pick: drop a "not a slot" entry now
+}
+// force: rebuild the dropdown even while it has the focus (after the user's own pick, when it is closed)
+function tplRender(force) {
+  const row = $id('tpl-row'), arrRow = $id('arr-row'), slotRow = $id('tpl-slot-row'),
+        sel = $id('tpl-slot'), adv = $id('tpl-advice');
+  if (!row || !arrRow || !slotRow || !sel || !adv) return;
+  const fits = activeNumElements === TPL_ELEMENTS;
+  const on = tplOn && fits;
+  row.style.display = fits ? '' : 'none';
+  arrRow.style.display = on ? 'none' : '';
+  slotRow.style.display = on ? '' : 'none';
+  if (!on) { adv.innerHTML = ''; return; }
+
+  const r = parseFloat($id('arr').value);
+  const cur = Number.isFinite(r) ? tplSlotFor(r) : null;
+  let opts = cur === null
+    ? `<option value="" selected title="Not a slot of the template">${Number.isFinite(r) ? r : '-'} mm</option>` : '';
+  opts += TPL_MARKS_MHZ.map(m =>
+    `<option value="${m}"${m === cur ? ' selected' : ''} title="Radius ${tplRadiusMm(m).toFixed(1)} mm">${m} MHz</option>`).join('');
+  // Rebuilt only when it changed, and never under an open dropdown
+  if ((force || document.activeElement !== sel) && sel.dataset.opts !== opts) { sel.innerHTML = opts; sel.dataset.opts = opts; }
+
+  const top = tplTopFreq(), best = tplBestFor(top.f);
+  const fTxt = top.f.toFixed(3) + ' MHz';
+  const from = top.id === null ? 'Centre frequency (no VFO)' : `Highest VFO: D${top.id}`;
+  if (best === null) {
+    adv.innerHTML = `<span style="color:#fb8d85" title="${from}, ${fTxt}. The smallest slot is good to ${TPL_MARKS_MHZ[0]} MHz">` +
+                    `${icon('warn', 't')}<span>No slot fits ${fTxt}</span></span>`;
+    return;
+  }
+  const why = `${from}, ${fTxt}. Best: the widest slot marked at or above it - wider spacing gives sharper bearings, up to half a wavelength between antennas`;
+  if (cur === best) {
+    adv.innerHTML = `<span style="color:#40ae67" title="${why}">Best slot for ${fTxt}</span>`;
+    return;
+  }
+  // A slot marked below the frequency is aliased (bearings can point the wrong way); one marked higher than the
+  // best is narrower, so it works with blunter bearings; a radius that is no slot gets the amber note too
+  const colour = cur !== null && cur < top.f ? '#fb8d85' : '#e3a842';
+  adv.innerHTML = `<span style="color:${colour}" title="${why}">Best for ${fTxt}: ${best} MHz</span> ` +
+                  `<button type="button" class="btn sm" onclick="tplPick(${best})" title="Sets the radius of the ${best} MHz slot - move the mounts there first">Use</button>`;
 }
 
 // UCA element ordering: antenna rings are wired CLOCKWISE (ANT0 on +x, ANT1
@@ -12065,6 +12191,7 @@ function updateDecimatorList(info) {
 
   decimatorInfo = info;
   decListMode = opMode;   // the cards depend on it (squelch methods offered)
+  tplRender();   // the template's best slot follows the highest VFO (Dreikor17 fork)
   if (typeof dlRenderWhat === 'function') dlRenderWhat();   // Setup Settings → Decoder Logging: what is logging
 
   // Drop beamformed overlays for decimators that no longer exist
