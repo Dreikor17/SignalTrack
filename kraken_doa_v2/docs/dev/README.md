@@ -8,7 +8,8 @@ every session needs and points here.
 |---|---|
 | `ai-assistant.md` | AI assistant |
 | `array-calculator.md` | Antenna array calculator |
-| `array-template.md` | 3D-printed template: slots in place of the Radius box, the best slot for the VFOs (added in the Dreikor17 fork) || `array-calibration.md` | Array calibration from ADS-B aircraft |
+| `array-template.md` | 3D-printed template: slots in place of the Radius box, the best slot for the VFOs (added in the Dreikor17 fork) |
+| `gps-bridge.md` | GPS bridge: a USB GPS on Windows for KrakenPi GPS, its Device line and port / baud picker (added in the Dreikor17 fork) || `array-calibration.md` | Array calibration from ADS-B aircraft |
 | `configuration.md` | Configuration, MUSIC DoA, UCA element ordering |
 | `debug-playback.md` | Debug playback |
 | `decoder-log.md` | Decoder data log |

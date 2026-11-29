@@ -156,14 +156,18 @@ librtlsdr fork and its tools, libusb). Pass the folder on with the package
 - **Wideband variant**: the moRFeus LO is driven through Windows' HID driver.
 - **GPS**: the client reads gpsd's JSON protocol (port 2947) as on Linux; on
   Windows that needs a gpsd-compatible server, otherwise use a static location.
-  Changed in the Dreikor17 fork (2026-11-29): `gps.bat` is one, and `run.bat`
-  starts it by itself in a minimized "KrakenSDR GPS" window (`run.bat stop`
-  stops it; `set KRAKEN_NO_GPS=1` leaves it out). It finds the COM port that
-  sends NMEA - the GPS must be in NMEA mode, not a binary one - remembers it
-  for the next start (`%LOCALAPPDATA%\KrakenSDR\gps_bridge.json`), serves it
-  as gpsd on 127.0.0.1:2947 and waits for the GPS if it is unplugged; the
-  client connects by itself. By hand: `gps.bat`, `gps.bat -Port COM5`,
-  `gps.bat -List` (`windows/gps_bridge.ps1`, nothing to install).
+  Changed in the Dreikor17 fork (2026-11-29): the client runs one itself, the
+  GPS bridge (`windows/gps_bridge.ps1`, nothing to install), while Station
+  Information's Location is **KrakenPi GPS**: a minimized "KrakenSDR GPS"
+  window that finds the COM port sending NMEA (the GPS must be in NMEA mode,
+  not a binary one), remembers it for the next start
+  (`%LOCALAPPDATA%\KrakenSDR\gps_bridge.json`), serves it as gpsd on
+  127.0.0.1:2947 and waits for the GPS if it is unplugged. Station
+  Information's **Device** line says what it found; when it finds nothing,
+  pick the **Port** and **Baud** there and press **Connect** (saved on the
+  receiver). Another location source stops it; `set KRAKEN_NO_GPS=1` turns it
+  off. By hand, without the client: `gps.bat`, `gps.bat -Port COM5`,
+  `gps.bat -List`. Design: `kraken_doa_v2/docs/dev/gps-bridge.md`.
 - **Python** (the AI assistant, Debug Playback's test transmissions): Python 3
   from python.org (found through its `py` launcher) or the Microsoft Store.
   The test transmissions need numpy + scipy: `py -m pip install numpy scipy`.

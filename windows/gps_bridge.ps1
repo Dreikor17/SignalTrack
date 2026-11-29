@@ -15,11 +15,15 @@
 #   gps.bat -Replay file.nmea   play a recorded NMEA file instead of a GPS (tests)
 #   gps.bat -Stop               stop a running bridge
 #
-# run.bat starts it by itself (-Auto: minimized; quiet when a bridge already
-# runs; KRAKEN_NO_GPS=1 skips it) and run.bat stop stops it. The port and speed
-# that worked are remembered (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and
-# tried first. A GPS unplugged while it runs is waited for on the same port.
-# kraken_doa connects by itself (it retries every few seconds). Ctrl+C stops it.
+# kraken_doa starts it itself while the location source is the receiver's GPS
+# (src/gps_bridge.cpp: -Managed -StatusFile <file>, in a minimized "KrakenSDR GPS"
+# window) and stops it when the source changes or kraken_doa ends; the page's
+# Station Information shows the state it writes (searching / running / lost /
+# failed / busy, and the COM ports for the port picker). -Auto: quiet when a
+# bridge already runs. The port and speed that worked are remembered
+# (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and tried first. A GPS unplugged
+# while it runs is waited for on the same port. kraken_doa connects by itself
+# (it retries every few seconds). Ctrl+C stops it.
 param(
     [string]$Port = '',
     [int]$Baud = 0,
@@ -27,9 +31,13 @@ param(
     [string]$Replay = '',
     [switch]$List,
     [switch]$Auto,
-    [switch]$Stop
+    [switch]$Stop,
+    [switch]$Managed,
+    [string]$StatusFile = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($Managed) { $Auto = $true }
+try { $Host.UI.RawUI.WindowTitle = 'KrakenSDR GPS' } catch { }
 $Inv = [Globalization.CultureInfo]::InvariantCulture   # JSON and NMEA use '.' whatever Windows' language
 function Say([string]$m) { Write-Host $m }
 function Num([double]$v, [string]$fmt) { return $v.ToString($fmt, $Inv) }
@@ -95,6 +103,24 @@ $mem = $null
 try { if (Test-Path -LiteralPath $MemFile) { $mem = Get-Content -LiteralPath $MemFile -Raw | ConvertFrom-Json } } catch { $mem = $null }
 
 $ports = @(Get-ComPorts)
+
+# The state for kraken_doa (-StatusFile): key=value lines, then one "comport=<port><TAB><name>"
+# per COM port. Replaced whole (a temporary file moved over it), so a reader never sees half of it
+function Write-Status([string]$state, [string]$port = '', [int]$baud = 0, [string]$message = '') {
+    if (-not $StatusFile) { return }
+    $clean = { param($t) ($t -replace '[\r\n\t]', ' ') }
+    $lines = @("state=$state", "port=$port", "baud=$baud", ("message=" + (& $clean $message)))   # (a comma binds before +)
+    foreach ($p in $ports) { $lines += ('comport=' + $p.Port + "`t" + (& $clean $p.Name)) }
+    try {
+        $dir = Split-Path -Parent $StatusFile
+        if ($dir) { New-Item -ItemType Directory -Force $dir | Out-Null }
+        $tmp = $StatusFile + '.tmp'
+        [IO.File]::WriteAllLines($tmp, [string[]]$lines, [Text.UTF8Encoding]::new($false))
+        Move-Item -LiteralPath $tmp -Destination $StatusFile -Force
+    } catch { }
+}
+$FailCode = if ($Managed) { 2 } else { 1 }
+
 if ($List) {
     if (-not $ports) { Say 'No COM ports.' }
     $ports | ForEach-Object { Say ("  {0,-6} {1}{2}" -f $_.Port, $_.Name, $(if ($_.LooksGps) { '   (looks like a GPS)' } else { '' })) }
@@ -108,10 +134,12 @@ try {
     $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $ListenPort)
     $listener.Start()
 } catch {
+    Write-Status 'busy' '' 0 "127.0.0.1:$ListenPort is taken by another GPS program (or a gps.bat window)"
     if ($Auto) { exit 0 }
     Say "Error: can't listen on 127.0.0.1:$ListenPort - is the GPS bridge already running (its window), or another GPS program?"
     exit 1
 }
+Write-Status 'searching'
 
 # --- the source: a GPS, or a recording ----------------------------------------
 $src = $null; $srcName = ''; $replayLines = $null; $replayAt = 0
@@ -120,6 +148,7 @@ if ($Replay) {
     if (-not $replayLines) { Say "Error: no NMEA sentences in $Replay"; exit 1 }
     $srcName = 'replay'
     Say "==> Playing $Replay ($($replayLines.Count) sentences, one fix a second)"
+    Write-Status 'running' 'replay' 0
 } else {
     $bauds = if ($Baud -gt 0) { @($Baud) } else { @(9600, 4800, 38400, 115200) }
     $try = if ($Port) { @($ports | Where-Object { $_.Port -eq $Port }) } else { @($ports | Sort-Object { -not $_.LooksGps }, Port) }
@@ -128,7 +157,10 @@ if ($Replay) {
     if (-not $Port -and $mem -and $mem.Port -and ($try | Where-Object { $_.Port -eq $mem.Port })) {
         $try = @($try | Where-Object { $_.Port -eq $mem.Port }) + @($try | Where-Object { $_.Port -ne $mem.Port })
     }
-    if (-not $try) { Say 'Error: no COM port - is the GPS plugged in? (gps.bat -List shows the ports)'; exit 1 }
+    if (-not $try) {
+        Write-Status 'failed' '' 0 'No COM port: is the GPS plugged in?'
+        Say 'Error: no COM port - is the GPS plugged in? (gps.bat -List shows the ports)'; exit $FailCode
+    }
     foreach ($c in $try) {
         $order = $bauds
         if ($Baud -le 0 -and $mem -and $c.Port -eq $mem.Port -and [int]$mem.Baud -gt 0) {
@@ -136,16 +168,24 @@ if ($Replay) {
         }
         foreach ($b in $order) {
             Say "    $($c.Port) at $b ... ($($c.Name))"
+            Write-Status 'searching' $c.Port $b
             if (Test-Nmea $c.Port $b) { $srcName = $c.Port; $Baud = $b; break }
         }
         if ($srcName) { break }
     }
     if (-not $srcName) {
-        Say 'Error: no COM port sends NMEA. Check the GPS is plugged in (gps.bat -List), or name it: gps.bat -Port COM5'
-        exit 1
+        $what = if ($Port) { "$Port sends no NMEA" + $(if ($Baud -gt 0) { " at $Baud baud" } else { '' }) } else { 'No COM port sends NMEA' }
+        Write-Status 'failed' $Port $Baud "$what (is the GPS in NMEA mode, not a binary one?)"
+        Say "Error: $what. Check the GPS is plugged in and in NMEA mode (gps.bat -List), or name it: gps.bat -Port COM5"
+        exit $FailCode
     }
-    $src = Open-Port $srcName $Baud
+    try { $src = Open-Port $srcName $Baud }
+    catch {
+        Write-Status 'failed' $srcName $Baud "$srcName could not be opened (another program has it?)"
+        Say "Error: $srcName could not be opened - another program may have it."; exit $FailCode
+    }
     Say "==> GPS on $srcName at $Baud baud"
+    Write-Status 'running' $srcName $Baud
     try {
         New-Item -ItemType Directory -Force $MemDir | Out-Null
         (@{ Port = $srcName; Baud = $Baud } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $MemFile -Encoding ascii
@@ -289,11 +329,12 @@ try {
                 $src = $null; $pending = ''
                 $st.Mode = 1; $st.Used = 0; Emit-Fix
                 Say "    GPS on $srcName lost - waiting for it to come back"
+                Write-Status 'lost' $srcName $Baud "$srcName unplugged - waiting for it"
                 $retryAt = [DateTime]::UtcNow
             }
         } elseif (([DateTime]::UtcNow - $retryAt).TotalSeconds -ge 2) {
             $retryAt = [DateTime]::UtcNow
-            try { $src = Open-Port $srcName $Baud; Say "    GPS on $srcName back" } catch { $src = $null }
+            try { $src = Open-Port $srcName $Baud; Say "    GPS on $srcName back"; Write-Status 'running' $srcName $Baud } catch { $src = $null }
         }
         Start-Sleep -Milliseconds 50
     }

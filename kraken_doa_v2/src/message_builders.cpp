@@ -25,6 +25,7 @@
 #include "incidents.hpp"
 #include "vfo_level.hpp"
 #include "trunk_follow.hpp"
+#include "gps_bridge.hpp"   // Changed in the Dreikor17 fork: the Windows GPS bridge's state
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -703,6 +704,8 @@ string MessageBuilders::build_system_status_message() {
     json << ",\"sats_used\":" << gps.sats_used;
     json << ",\"sats_visible\":" << gps.sats_visible;
     json << ",\"timestamp\":" << gps.timestamp_ms;
+    // Changed in the Dreikor17 fork (2026-11-29): the Windows GPS bridge (gps_bridge.hpp; none on Linux)
+    if (const std::string b = gpsbridge::status_json(); !b.empty()) json << ",\"bridge\":" << b;
     json << "}";
 
     // Station identity + effective location (callsign and the lat/lon/heading

@@ -29,6 +29,11 @@ mkdir -p "$OUT/heimdall_v2" "$OUT/kraken_doa_v2/plugins" "$OUT/tools"
 
 # launcher + docs
 cp "$ROOT/krakensdr.exe" "$ROOT/run.bat" "$OUT/"
+# Changed in the Dreikor17 fork (2026-11-29): the GPS bridge kraken_doa runs for a USB GPS
+# (../kraken_doa_v2/src/gps_bridge.cpp: ..\windows\gps_bridge.ps1 from kraken_doa_v2\), and gps.bat
+mkdir -p "$OUT/windows"
+cp "$ROOT/windows/gps_bridge.ps1" "$OUT/windows/"
+[[ -f "$ROOT/gps.bat" ]] && cp "$ROOT/gps.bat" "$OUT/"
 [[ -f "$ROOT/WINDOWS.md" ]] && cp "$ROOT/WINDOWS.md" "$OUT/"
 
 # heimdall: the exe + its web UI

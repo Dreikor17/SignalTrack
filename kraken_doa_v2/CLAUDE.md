@@ -223,7 +223,8 @@ the job's scratch directory (not committed). The established setup:
 | The icon set (one monochrome SVG sprite, `icon()`, the names; no emoji) | `icons.md` |
 | KrakenSDR Wideband (downconverter) variant | `wideband-variant.md` |
 | Patch / 3D topology; antenna array calculator | `patch-3d-topology.md`, `array-calculator.md` |
-| 3D-printed template: the slot dropdown in place of the Radius box, the best slot for the VFOs, `UI:ARRAY_TEMPLATE:` (added in the Dreikor17 fork) | `array-template.md` || Spectrum views (FFT message type 7); the Display box's Data rate (the receiver's byte counters, `NET_STATS:`; the page's own count; over whole sweeps in sweep mode); the live waterfall's recolour (and why Auto doesn't); the picture (PNG) of the spectrum and the waterfall | `spectrum-views.md` |
+| 3D-printed template: the slot dropdown in place of the Radius box, the best slot for the VFOs, `UI:ARRAY_TEMPLATE:` (added in the Dreikor17 fork) | `array-template.md` |
+| GPS bridge: a USB GPS on Windows (`gps_bridge.cpp` runs `windows/gps_bridge.ps1` while the source is KrakenPi GPS; `GPS_DEVICE:`; the Device line and port / baud picker) (added in the Dreikor17 fork) | `gps-bridge.md` || Spectrum views (FFT message type 7); the Display box's Data rate (the receiver's byte counters, `NET_STATS:`; the page's own count; over whole sweeps in sweep mode); the live waterfall's recolour (and why Auto doesn't); the picture (PNG) of the spectrum and the waterfall | `spectrum-views.md` |
 | Noise floor (the spectrum's 0 dB) | `noise-floor.md` |
 | Bearing spectrum: the spectrum coloured by the DoA of each point (FFT message type 9, `BIN_DOA:`) | `bearing-spectrum.md` |
 | Signal ID: every signal labelled with its type (the classifier core, training, the runtime service, `SIGCLASS:`, the labels and the box); the Bands bar (worldwide ITU bands over the spectrum, the table and its sources) | `signal-classifier.md` |

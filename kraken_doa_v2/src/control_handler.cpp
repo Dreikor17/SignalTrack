@@ -43,6 +43,7 @@
 #include "updater.hpp"
 #include "antenna_bias.hpp"
 #include "cert_status.hpp"
+#include "gps_bridge.hpp"   // Changed in the Dreikor17 fork: the Windows GPS bridge
 #include <string>
 #include <utility>
 #include <sstream>
@@ -372,6 +373,7 @@ static bool is_replayed_command(string_view msg) {
         "BIN_DOA:",   // 🎨 bearing spectrum
         "SIGCLASS:",  // Signal ID (the pages draw the {"sigclass"} state)
         "STATION_ID:", "STATION_COLOR:", "LOCATION_SOURCE:", "STATIC_LOCATION:",
+        "GPS_DEVICE:",   // Changed in the Dreikor17 fork: the Windows GPS bridge's device
         "LOG_INTERVAL:", "LOG_FORMAT:",
         "WEB_MAPPER:", "WEB_MAPPER_MODE:", "WEB_MAPPER_KEY:",
         "WEB_MAPPER_URL:", "WEB_MAPPER_WS_PORT:",
@@ -1965,7 +1967,35 @@ void ControlHandler::handle_message_impl(string_view message) {
         else if (src == "mobile") ls = LocationSource::MOBILE;
         else throw CommandRejected("location source must be static, gps or mobile");
         station_info.setSource(ls);
+        // Changed in the Dreikor17 fork (2026-11-29): on Windows the receiver's GPS is the GPS
+        // bridge, run while this source is selected (gps_bridge.hpp; nothing on Linux)
+        gpsbridge::set_wanted(ls == LocationSource::GPS);
         cout << "Location source set to '" << src << "'" << endl;
+    }
+    else if (message.starts_with("GPS_DEVICE:")) {
+        // Added in the Dreikor17 fork (2026-11-29): the Windows GPS bridge's device (gps_bridge.hpp) -
+        // "auto" (find the COM port that sends NMEA) or "COM<n>,<baud>" (baud 0 = try the usual
+        // speeds). Persisted and replayed; every one starts the bridge afresh (the page's Connect)
+        const string v(message.substr(11));
+        string port;
+        int baud = 0;
+        if (v != "auto") {
+            const auto digits = [](const string& s) {
+                return !s.empty() && s.size() <= 6 && std::all_of(s.begin(), s.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+            };
+            const size_t comma = v.find(',');
+            port = v.substr(0, comma);
+            const string b = comma == string::npos ? "0" : v.substr(comma + 1);
+            bool ok = port.size() > 3 && port.compare(0, 3, "COM") == 0 && digits(port.substr(3)) && digits(b);
+            if (ok) {
+                baud = std::stoi(b);
+                ok = baud == 0 || baud == 4800 || baud == 9600 || baud == 19200 || baud == 38400 || baud == 57600 || baud == 115200;
+            }
+            if (!ok) throw CommandRejected("GPS_DEVICE must be auto or COM<n>,<baud> (0, 4800, 9600, 19200, 38400, 57600 or 115200)");
+            g_applied_cmd = "GPS_DEVICE:" + port + "," + std::to_string(baud);
+        }
+        gpsbridge::set_device(port, baud);
+        cout << "GPS device: " << (port.empty() ? string("auto-detect") : port + (baud ? " at " + std::to_string(baud) + " baud" : " (any speed)")) << endl;
     }
     else if (message.starts_with("STATIC_LOCATION:")) {
         // Format: <lat>,<lon>,<heading>. A malformed value throws in stod and is

@@ -18,6 +18,8 @@ fingerprints.db
 fftw_wisdom*
 doa_settings.json
 doa_settings.json.tmp
+# Changed in the Dreikor17 fork: the Windows GPS bridge's state (src/gps_bridge.cpp)
+gps_bridge_status.txt*
 *.pem
 *.key
 *.crt

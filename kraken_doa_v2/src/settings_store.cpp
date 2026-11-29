@@ -212,6 +212,9 @@ bool write_file_atomic(const char* path, const std::string& data) {
         // the station's colour: a swatch id or "none" (docs/dev/station-identity.md at the repo root)
         {"station_color",            "STATION_COLOR:",            VType::STRING, "none"},
         {"location_source",          "LOCATION_SOURCE:",          VType::STRING, "gps"},
+        // Changed in the Dreikor17 fork (2026-11-29): the Windows GPS bridge's device - "auto" or
+        // "COM<n>,<baud>" (gps_bridge.hpp); stored on Linux too, unused there
+        {"gps_device",               "GPS_DEVICE:",               VType::STRING, "auto"},
         {"static_location",          "STATIC_LOCATION:",          VType::STRING, "0,0,0"},
         // Web mapper output (built-in replacement for web_mapper_middleware).
         // Config precedes the enable flag in replay order so a restored

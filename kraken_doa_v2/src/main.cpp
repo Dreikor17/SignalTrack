@@ -40,6 +40,7 @@
 #include "updater.hpp"
 #include "sigclass_service.hpp"
 #include "digital/dig_plugin.hpp"
+#include "gps_bridge.hpp"   // Changed in the Dreikor17 fork: the Windows GPS bridge
 #include <iostream>
 #include <thread>
 #include <chrono>
@@ -310,6 +311,9 @@ int main(int argc, char* argv[]) {
     // Start the gpsd client (reads location/heading in the background; harmless
     // no-op if gpsd is down or no receiver is attached).
     gps_client.start();
+    // Changed in the Dreikor17 fork (2026-11-29): Windows - the GPS bridge for the receiver's GPS
+    // (started by the location source; a no-op on Linux)
+    gpsbridge::init();
 
     // Decimator manager initialized in data_receiver_thread
 
@@ -500,6 +504,8 @@ int main(int argc, char* argv[]) {
     trunk::save_now();   // the systems file's last unsaved change (trunk following)
     continuous_scanner.stop();
 
+    // Changed in the Dreikor17 fork (2026-11-29): the GPS bridge first (Windows; a no-op on Linux)
+    gpsbridge::shutdown();
     // Stop the gpsd client thread (its socket read has a 2s timeout so the
     // join completes promptly).
     gps_client.stop();
