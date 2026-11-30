@@ -158,14 +158,16 @@ librtlsdr fork and its tools, libusb). Pass the folder on with the package
   Windows that needs a gpsd-compatible server, otherwise use a static location.
   Changed in the Dreikor17 fork (2026-11-29): the client runs one itself, the
   GPS bridge (`windows/gps_bridge.ps1`, nothing to install), while Station
-  Information's Location is **KrakenPi GPS**: a minimized "KrakenSDR GPS"
-  window that finds the COM port sending NMEA (the GPS must be in NMEA mode,
-  not a binary one), remembers it for the next start
+  Information's Location is **KrakenPi GPS**, with no window: it finds the COM
+  port sending NMEA (the GPS must be in NMEA mode, not a binary one; a port in
+  use is waited for a few seconds), remembers it for the next start
   (`%LOCALAPPDATA%\KrakenSDR\gps_bridge.json`), serves it as gpsd on
   127.0.0.1:2947 and waits for the GPS if it is unplugged. Station
-  Information's **Device** line says what it found; when it finds nothing,
-  pick the **Port** and **Baud** there and press **Connect** (saved on the
-  receiver). Another location source stops it; `set KRAKEN_NO_GPS=1` turns it
+  Information's **Device** line says what it found, and when it finds nothing,
+  why (in use, no NMEA at any speed, no COM port) - it then tries again every
+  10 s. **Change** (or the lists shown after a failure) picks the **Port** and
+  **Baud**; **Connect** (saved on the receiver). What it did:
+  `kraken_doa_v2\gps_bridge.log`. Another location source stops it; `set KRAKEN_NO_GPS=1` turns it
   off. By hand, without the client: `gps.bat`, `gps.bat -Port COM5`,
   `gps.bat -List`. Design: `kraken_doa_v2/docs/dev/gps-bridge.md`.
 - **Python** (the AI assistant, Debug Playback's test transmissions): Python 3

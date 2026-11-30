@@ -3328,7 +3328,7 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
         <!-- GPS (gpsd): the fix and what the receiver reports - updateGpsStatus() -->
         <div class="sec" id="gps-sec">
           <div class="ctrl-row">
-            <label>GPS<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Location &amp; heading come from gpsd. A compass heading is used when the receiver provides one; otherwise heading is inferred from movement (course over ground). With no GPS, all values are 0.<span class="os-win"> Windows has no gpsd of its own, so while KrakenPi GPS is the location source the receiver runs a GPS bridge for a USB GPS in a minimized "KrakenSDR GPS" window: it finds the COM port that sends NMEA (the GPS must be in NMEA mode) and serves it as gpsd. Device shows what it found; when it finds nothing, pick the port and the speed and press Connect. KRAKEN_NO_GPS=1 turns the bridge off; KRAKEN_GPSD_HOST (and KRAKEN_GPSD_PORT) use a gpsd on the network instead.</span></span></span></label>
+            <label>GPS<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Location &amp; heading come from gpsd. A compass heading is used when the receiver provides one; otherwise heading is inferred from movement (course over ground). With no GPS, all values are 0.<span class="os-win"> Windows has no gpsd of its own, so while KrakenPi GPS is the location source the receiver runs a GPS bridge for a USB GPS, with no window: it finds the COM port that sends NMEA (the GPS must be in NMEA mode) and serves it as gpsd; when it finds nothing it says why and tries again every 10 s. Device shows what it found; to choose the port and the speed yourself, press Change (or use the lists shown after a failure) and Connect. What it did is in kraken_doa_v2\gps_bridge.log. KRAKEN_NO_GPS=1 turns the bridge off; KRAKEN_GPSD_HOST (and KRAKEN_GPSD_PORT) use a gpsd on the network instead.</span></span></span></label>
             <span class="cv" id="gps-status-cv">
               <span id="gps-dot" style="color:#707883">&#9679;</span>
               <span id="gps-status-text">No GPS</span>
@@ -3342,6 +3342,7 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
               <span class="cv" id="gps-bridge-state">-</span>
               <button type="button" class="btn sm" id="gps-bridge-change" style="margin-left:auto;display:none" onclick="gpsBridgeOpenPick()" title="Pick the GPS's COM port and speed">Change</button>
             </div>
+            <div id="gps-bridge-why" class="sb-note"></div>
             <div id="gps-bridge-pick" style="display:none">
               <div class="ctrl-row">
                 <label for="gps-bridge-port">Port</label>
@@ -21777,7 +21778,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-fdk-aac`,
     lost:      ['Unplugged - waiting', '#e3a842'],
     failed:    ['Auto-detect failed', '#fb8d85'],
     busy:      ['Port 2947 in use', '#fb8d85'],
-    stopped:   ['GPS window closed', '#fb8d85'],
+    stopped:   ['Bridge ended', '#fb8d85'],
   };
   function gpsBridgeRender(b) {
     const box = $id('gps-bridge');
@@ -21793,6 +21794,12 @@ pacman -S --needed mingw-w64-ucrt-x86_64-fdk-aac`,
     const html = `<span style="color:${colour}" title="${escapeHtml(b.message || text)}">${escapeHtml(text)}${b.state === 'searching' || b.state === 'starting' ? '…' : ''}</span>`;
     if (st && st.dataset.html !== html) { st.innerHTML = html; st.dataset.html = html; }   // written when it changed (a title survives)
     const needPick = b.state === 'failed' || b.state === 'busy' || b.state === 'stopped';
+    // why, in words, when something is wrong (a hover tip alone hid it: the first field test had to guess)
+    const why = $id('gps-bridge-why');
+    if (why) {
+      const w = (needPick || b.state === 'lost') ? (b.message || '') : '';
+      if (why.textContent !== w) why.textContent = w;   // text, not HTML: device names come from Windows
+    }
     const pick = $id('gps-bridge-pick'), change = $id('gps-bridge-change');
     if (pick) pick.style.display = (needPick || gpsBridgePickOpen) ? '' : 'none';
     if (change) change.style.display = (needPick || gpsBridgePickOpen) ? 'none' : '';

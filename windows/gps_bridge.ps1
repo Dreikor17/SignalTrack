@@ -16,14 +16,16 @@
 #   gps.bat -Stop               stop a running bridge
 #
 # kraken_doa starts it itself while the location source is the receiver's GPS
-# (src/gps_bridge.cpp: -Managed -StatusFile <file>, in a minimized "KrakenSDR GPS"
-# window) and stops it when the source changes or kraken_doa ends; the page's
-# Station Information shows the state it writes (searching / running / lost /
-# failed / busy, and the COM ports for the port picker). -Auto: quiet when a
-# bridge already runs. The port and speed that worked are remembered
-# (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and tried first. A GPS unplugged
-# while it runs is waited for on the same port. kraken_doa connects by itself
-# (it retries every few seconds). Ctrl+C stops it.
+# (src/gps_bridge.cpp: -Managed -StatusFile <file> -LogFile <file>, with no window)
+# and stops it when the source changes or kraken_doa ends; the page's Station
+# Information shows the state it writes (searching / running / lost / failed /
+# busy, why, and the COM ports for the port picker). Managed, a search that finds
+# nothing is tried again every 10 s (a GPS plugged in later, a port another
+# program let go of). A port in use is waited for a few seconds before it counts
+# as in use. -Auto: quiet when a bridge already runs. The port and speed that
+# worked are remembered (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and tried
+# first. A GPS unplugged while it runs is waited for on the same port. kraken_doa
+# connects by itself (it retries every few seconds). Ctrl+C stops it.
 param(
     [string]$Port = '',
     [int]$Baud = 0,
@@ -33,13 +35,26 @@ param(
     [switch]$Auto,
     [switch]$Stop,
     [switch]$Managed,
-    [string]$StatusFile = ''
+    [string]$StatusFile = '',
+    [string]$LogFile = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($Managed) { $Auto = $true }
 try { $Host.UI.RawUI.WindowTitle = 'KrakenSDR GPS' } catch { }
 $Inv = [Globalization.CultureInfo]::InvariantCulture   # JSON and NMEA use '.' whatever Windows' language
-function Say([string]$m) { Write-Host $m }
+# What it does goes to the console, and with -LogFile to that file too (kraken_doa runs it with no
+# window: the log is where a failure explains itself). Started afresh each run, kept small
+if ($LogFile) { try { Set-Content -LiteralPath $LogFile -Value ("gps_bridge.ps1 started " + [DateTime]::Now.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)) -Encoding ascii } catch { $LogFile = '' } }
+function Say([string]$m) {
+    Write-Host $m
+    if ($LogFile) {
+        try {
+            if ((Get-Item -LiteralPath $LogFile).Length -lt 1MB) {
+                Add-Content -LiteralPath $LogFile -Value ([DateTime]::Now.ToString('HH:mm:ss ', [Globalization.CultureInfo]::InvariantCulture) + $m) -Encoding ascii
+            }
+        } catch { }
+    }
+}
 function Num([double]$v, [string]$fmt) { return $v.ToString($fmt, $Inv) }
 
 # --- the COM ports and what Windows calls them --------------------------------
@@ -70,29 +85,47 @@ function Open-Port([string]$p, [int]$b) {
 }
 
 # Does the port send NMEA at this speed? Listens up to 2.5 s
+# Does the port send NMEA at this speed? Listens up to 2.5 s. 'nmea', 'quiet' (open, but no
+# NMEA: another speed, a binary mode, not a GPS), 'busy' (another program has the port - waited
+# for up to 6 s first: a bridge that was just stopped lets go of it a moment later) or 'gone'
+# (it can't be opened at all). A busy port used to count as "no NMEA" at once, at every speed
 function Test-Nmea([string]$p, [int]$b) {
     $sp = $null
+    $busyUntil = [DateTime]::UtcNow.AddSeconds(6)
+    while (-not $sp) {
+        try { $sp = Open-Port $p $b }
+        catch [System.UnauthorizedAccessException] {
+            if ([DateTime]::UtcNow -ge $busyUntil) { return 'busy' }
+            Start-Sleep -Milliseconds 500
+        }
+        catch { if ($_.Exception.InnerException -is [System.UnauthorizedAccessException] -and [DateTime]::UtcNow -lt $busyUntil) { Start-Sleep -Milliseconds 500 } else { return $(if ($_.Exception.InnerException -is [System.UnauthorizedAccessException]) { 'busy' } else { 'gone' }) } }
+    }
     try {
-        $sp = Open-Port $p $b
         $buf = ''
         $until = [DateTime]::UtcNow.AddSeconds(2.5)
         while ([DateTime]::UtcNow -lt $until) {
             if ($sp.BytesToRead -gt 0) { $buf += $sp.ReadExisting() }
-            if ($buf -match '\$G[PNLAB](RMC|GGA),') { return $true }
+            if ($buf -match '\$G[PNLAB](RMC|GGA),') { return 'nmea' }
             Start-Sleep -Milliseconds 100
         }
-        return $false
-    } catch { return $false }
-    finally { if ($sp) { try { $sp.Close() } catch { } } }
+        return 'quiet'
+    } catch { return 'gone' }
+    finally { try { $sp.Close() } catch { } }
 }
 
 # -Stop: every other running bridge (run.bat stop)
 if ($Stop) {
     $n = 0
+    $script:stopped = @()
     Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
         Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'gps_bridge\.ps1' -and $_.CommandLine -notmatch '-Stop' } |
-        ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $n++ } catch { } }
-    if ($n) { Say "GPS bridge stopped." }
+        ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop; $n++; $script:stopped += @($_.ProcessId) } catch { } }
+    if ($n) {
+        # gone for real before this returns: the next bridge probes the COM port right after
+        foreach ($id in $script:stopped) { try { Wait-Process -Id $id -Timeout 5 -ErrorAction Stop } catch { } }
+        Start-Sleep -Milliseconds 500   # Windows lets go of the port a moment after the process ends
+        Say "GPS bridge stopped."
+    }
     exit 0
 }
 
@@ -151,38 +184,54 @@ if ($Replay) {
     Write-Status 'running' 'replay' 0
 } else {
     $bauds = if ($Baud -gt 0) { @($Baud) } else { @(9600, 4800, 38400, 115200) }
-    $try = if ($Port) { @($ports | Where-Object { $_.Port -eq $Port }) } else { @($ports | Sort-Object { -not $_.LooksGps }, Port) }
-    if ($Port -and -not $try) { $try = @([pscustomobject]@{ Port = $Port; Name = $Port; LooksGps = $true }) }
-    # last time's port first, at last time's speed first
-    if (-not $Port -and $mem -and $mem.Port -and ($try | Where-Object { $_.Port -eq $mem.Port })) {
-        $try = @($try | Where-Object { $_.Port -eq $mem.Port }) + @($try | Where-Object { $_.Port -ne $mem.Port })
-    }
-    if (-not $try) {
-        Write-Status 'failed' '' 0 'No COM port: is the GPS plugged in?'
-        Say 'Error: no COM port - is the GPS plugged in? (gps.bat -List shows the ports)'; exit $FailCode
-    }
-    foreach ($c in $try) {
-        $order = $bauds
-        if ($Baud -le 0 -and $mem -and $c.Port -eq $mem.Port -and [int]$mem.Baud -gt 0) {
-            $order = @([int]$mem.Baud) + @($bauds | Where-Object { $_ -ne [int]$mem.Baud })
+    # One pass over the ports (listed afresh: a GPS plugged in since). True with $srcName / $Baud
+    # set, else $script:why says what each port did. $quiet: no 'searching' state (a retry - the
+    # page keeps showing the failure and its picker)
+    function Find-Gps([bool]$quiet) {
+        $script:ports = @(Get-ComPorts)
+        $try = if ($Port) { @($script:ports | Where-Object { $_.Port -eq $Port }) } else { @($script:ports | Sort-Object { -not $_.LooksGps }, Port) }
+        if ($Port -and -not $try) { $try = @([pscustomobject]@{ Port = $Port; Name = $Port; LooksGps = $true }) }
+        # last time's port first, at last time's speed first
+        if (-not $Port -and $mem -and $mem.Port -and ($try | Where-Object { $_.Port -eq $mem.Port })) {
+            $try = @($try | Where-Object { $_.Port -eq $mem.Port }) + @($try | Where-Object { $_.Port -ne $mem.Port })
         }
-        foreach ($b in $order) {
-            Say "    $($c.Port) at $b ... ($($c.Name))"
-            Write-Status 'searching' $c.Port $b
-            if (Test-Nmea $c.Port $b) { $srcName = $c.Port; $Baud = $b; break }
+        if (-not $try) { $script:why = 'no COM port: is the GPS plugged in?'; return $false }
+        $reasons = @()
+        foreach ($c in $try) {
+            $order = $bauds
+            if ($Baud -le 0 -and $mem -and $c.Port -eq $mem.Port -and [int]$mem.Baud -gt 0) {
+                $order = @([int]$mem.Baud) + @($bauds | Where-Object { $_ -ne [int]$mem.Baud })
+            }
+            $res = ''
+            foreach ($b in $order) {
+                Say "    $($c.Port) at $b ... ($($c.Name))"
+                if (-not $quiet) { Write-Status 'searching' $c.Port $b }
+                $res = Test-Nmea $c.Port $b
+                Say "      -> $res"
+                if ($res -eq 'nmea') { $script:srcName = $c.Port; $script:Baud = $b; return $true }
+                if ($res -ne 'quiet') { break }   # in use / gone: another speed can't do better
+            }
+            $reasons += $(switch ($res) {
+                'busy'  { "$($c.Port) is in use by another program" }
+                'gone'  { "$($c.Port) could not be opened" }
+                default { "$($c.Port) sends no NMEA at " + ($order -join ', ') + ' baud (in a binary mode?)' }
+            })
         }
-        if ($srcName) { break }
+        $script:why = $reasons -join '; '
+        return $false
     }
-    if (-not $srcName) {
-        $what = if ($Port) { "$Port sends no NMEA" + $(if ($Baud -gt 0) { " at $Baud baud" } else { '' }) } else { 'No COM port sends NMEA' }
-        Write-Status 'failed' $Port $Baud "$what (is the GPS in NMEA mode, not a binary one?)"
-        Say "Error: $what. Check the GPS is plugged in and in NMEA mode (gps.bat -List), or name it: gps.bat -Port COM5"
-        exit $FailCode
-    }
-    try { $src = Open-Port $srcName $Baud }
-    catch {
-        Write-Status 'failed' $srcName $Baud "$srcName could not be opened (another program has it?)"
-        Say "Error: $srcName could not be opened - another program may have it."; exit $FailCode
+    $retry = $false
+    while ($true) {
+        if (Find-Gps $retry) {
+            try { $src = Open-Port $srcName $Baud; break }
+            catch { $script:why = "$srcName sent NMEA but could not be opened again (in use?)"; $script:srcName = '' }
+        }
+        $again = if ($Managed) { ' - trying again every 10 s' } else { '' }
+        Write-Status 'failed' $Port $(if ($Port) { $Baud } else { 0 }) ($script:why + $again)
+        Say "Error: no GPS found - $($script:why)$again"
+        if (-not $Managed) { Say 'Check the GPS is plugged in and in NMEA mode (gps.bat -List), or name it: gps.bat -Port COM5'; exit $FailCode }
+        $retry = $true
+        Start-Sleep -Seconds 10
     }
     Say "==> GPS on $srcName at $Baud baud"
     Write-Status 'running' $srcName $Baud

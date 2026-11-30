@@ -40,6 +40,7 @@ using clk = std::chrono::steady_clock;
 // the script sits in ../windows/ in a checkout and in the package alike)
 constexpr const char* SCRIPT = "..\\windows\\gps_bridge.ps1";
 constexpr const char* STATUS_FILE = "gps_bridge_status.txt";
+constexpr const char* LOG_FILE = "gps_bridge.log";   // what the windowless bridge did (each run anew)
 constexpr auto SETTLE = std::chrono::milliseconds(1000);   // changes this close together: one start
 
 struct ComPort { std::string port, name; };
@@ -112,13 +113,13 @@ void clear_stale() {
     p.close();
 }
 
-// cmd /c start /min /wait: the bridge in a console window of its own (minimized,
-// "KrakenSDR GPS"), cmd waiting for it - so this Process lives as long as the
-// bridge, and kill() ends the Job both are in (kill_tree)
+// powershell.exe itself, with no window (Console::Hidden = CREATE_NO_WINDOW: the user's
+// wish 2026-11-29 - it was a minimized window through cmd /c start, which popped up);
+// what it does goes to LOG_FILE, its state to STATUS_FILE. kill() ends its Job (kill_tree)
 std::shared_ptr<kproc::Process> spawn_bridge(const std::string& port, int baud, std::string* err) {
     kproc::SpawnOptions o;
-    o.argv = {"cmd.exe", "/c", "start", "KrakenSDR GPS", "/min", "/wait", g_ps, "-NoProfile", "-ExecutionPolicy", "Bypass",
-              "-File", SCRIPT, "-Managed", "-StatusFile", STATUS_FILE};
+    o.argv = {g_ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+              "-File", SCRIPT, "-Managed", "-StatusFile", STATUS_FILE, "-LogFile", LOG_FILE};
     if (!port.empty()) {
         o.argv.push_back("-Port");
         o.argv.push_back(port);
@@ -162,9 +163,10 @@ void manager() {
             if (g_proc->try_wait(&es)) {
                 g_proc->close();
                 g_proc.reset();
-                // failed / busy keep their reason; one that ended running or searching was closed by hand
+                // failed / busy keep their reason; one that ended running or searching ended unasked
+                // (ended from the Task Manager, PowerShell itself failing): its log says what it did
                 if (st_state != "failed" && st_state != "busy")
-                    set_state_locked("stopped", "The KrakenSDR GPS window was closed");
+                    set_state_locked("stopped", std::string("The GPS bridge ended - kraken_doa_v2\\") + LOG_FILE + " says what it did");
                 std::cout << "GPS bridge ended: " << st_state << (st_message.empty() ? "" : " - " + st_message) << std::endl;
             }
         }

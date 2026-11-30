@@ -4,13 +4,14 @@
 //
 // A USB GPS on Windows for the "KrakenPi GPS" location source. Windows has no
 // gpsd, so while that source is selected kraken_doa runs the GPS bridge
-// (../windows/gps_bridge.ps1, Windows PowerShell) in a minimized "KrakenSDR
-// GPS" window: it finds the COM port that sends NMEA (or uses the one
-// GPS_DEVICE: names) and serves it as gpsd on 127.0.0.1:2947, where
-// GpsdClient reads it as on Linux. The bridge writes its state to
-// gps_bridge_status.txt (cwd-relative), read here and sent to the pages in
-// the system status ("gps":{"bridge":{...}}): the page shows it and offers a
-// port / baud picker when auto-detection fails.
+// (../windows/gps_bridge.ps1, Windows PowerShell) with no window: it finds the
+// COM port that sends NMEA (or uses the one GPS_DEVICE: names; a search that
+// finds nothing is tried again every 10 s) and serves it as gpsd on
+// 127.0.0.1:2947, where GpsdClient reads it as on Linux. The bridge writes its
+// state to gps_bridge_status.txt and what it did to gps_bridge.log (both
+// cwd-relative); the state goes to the pages in the system status
+// ("gps":{"bridge":{...}}): the page shows it, why a search failed, and offers
+// a port / baud picker.
 //
 // Linux / macOS: a real gpsd serves the GPS; nothing here runs (available()
 // is false, status_json() is empty). Windows: off with KRAKEN_NO_GPS=1, or
