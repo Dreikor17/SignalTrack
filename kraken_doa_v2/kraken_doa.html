@@ -3328,34 +3328,35 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
         <!-- GPS (gpsd): the fix and what the receiver reports - updateGpsStatus() -->
         <div class="sec" id="gps-sec">
           <div class="ctrl-row">
-            <label>GPS<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Location &amp; heading come from gpsd. A compass heading is used when the receiver provides one; otherwise heading is inferred from movement (course over ground). With no GPS, all values are 0.<span class="os-win"> Windows has no gpsd of its own, so while KrakenPi GPS is the location source the receiver runs a GPS bridge for a USB GPS, with no window: it finds the COM port that sends NMEA (the GPS must be in NMEA mode) and serves it as gpsd; when it finds nothing it says why and tries again every 10 s. Device shows what it found; to choose the port and the speed yourself, press Change (or use the lists shown after a failure) and Connect. What it did is in kraken_doa_v2\gps_bridge.log. KRAKEN_NO_GPS=1 turns the bridge off; KRAKEN_GPSD_HOST (and KRAKEN_GPSD_PORT) use a gpsd on the network instead.</span></span></span></label>
+            <label>GPS<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Location &amp; heading come from gpsd. A compass heading is used when the receiver provides one; otherwise heading is inferred from movement (course over ground). With no GPS, all values are 0.<span class="os-win"> Windows has no gpsd of its own, so with KrakenPi GPS the location source the receiver runs a GPS bridge for a USB GPS when you press Connect (never by itself at start), with no window: on Auto it finds the COM port that sends NMEA and the speed (the GPS must be in NMEA mode), or uses the port and speed chosen, and serves the GPS as gpsd. One attempt: when it finds nothing, Device says why - fix that and press Connect again. Refresh lists the COM ports again (a GPS plugged in later). What it did is in kraken_doa_v2\gps_bridge.log. KRAKEN_NO_GPS=1 turns the bridge off; KRAKEN_GPSD_HOST (and KRAKEN_GPSD_PORT) use a gpsd on the network instead.</span></span></span></label>
             <span class="cv" id="gps-status-cv">
               <span id="gps-dot" style="color:#707883">&#9679;</span>
               <span id="gps-status-text">No GPS</span>
             </span>
           </div>
-          <!-- Changed in the Dreikor17 fork (2026-11-29): the Windows GPS bridge - what it found, and the
-               port / baud picker when auto-detection fails (GPS BRIDGE script; docs/dev/gps-bridge.md) -->
+          <!-- Changed in the Dreikor17 fork (2026-11-29): the Windows GPS bridge - its state, why it failed,
+               the port / baud (Auto / Auto at every start), Refresh and Connect (GPS BRIDGE script;
+               docs/dev/gps-bridge.md) -->
           <div id="gps-bridge" style="display:none">
             <div class="ctrl-row">
               <label>Device</label>
               <span class="cv" id="gps-bridge-state">-</span>
-              <button type="button" class="btn sm" id="gps-bridge-change" style="margin-left:auto;display:none" onclick="gpsBridgeOpenPick()" title="Pick the GPS's COM port and speed">Change</button>
             </div>
             <div id="gps-bridge-why" class="sb-note"></div>
-            <div id="gps-bridge-pick" style="display:none">
-              <div class="ctrl-row">
-                <label for="gps-bridge-port">Port</label>
-                <select id="gps-bridge-port" style="flex:1;min-width:0" onchange="gpsBridgeBaudState()" title="The GPS's COM port, as Windows names it; Auto finds the one that sends NMEA"></select>
-              </div>
-              <div class="ctrl-row">
-                <label for="gps-bridge-baud">Baud</label>
-                <select id="gps-bridge-baud" style="flex:1" title="The GPS's speed; Auto tries 9600, 4800, 38400 and 115200">
-                  <option value="0">Auto</option><option value="4800">4800</option><option value="9600">9600</option>
-                  <option value="19200">19200</option><option value="38400">38400</option><option value="57600">57600</option><option value="115200">115200</option>
-                </select>
-                <button type="button" class="btn sm primary" onclick="gpsBridgeConnect()" title="Start the GPS bridge on this port (Auto: search again)">Connect</button>
-              </div>
+            <div class="ctrl-row">
+              <label for="gps-bridge-port">Port</label>
+              <select id="gps-bridge-port" style="flex:1;min-width:0" onchange="gpsBridgeBaudState()" title="The GPS's COM port, as Windows names it; Auto finds the one that sends NMEA"><option value="">Auto</option></select>
+            </div>
+            <div class="ctrl-row">
+              <label for="gps-bridge-baud">Baud</label>
+              <select id="gps-bridge-baud" style="flex:1" title="The GPS's speed; Auto tries 9600, 4800, 38400 and 115200" disabled>
+                <option value="0">Auto</option><option value="4800">4800</option><option value="9600">9600</option>
+                <option value="19200">19200</option><option value="38400">38400</option><option value="57600">57600</option><option value="115200">115200</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <button type="button" class="btn sm" id="gps-bridge-refresh" onclick="gpsBridgeRefresh()" title="List the COM ports again (a GPS plugged in since)">Refresh</button>
+              <button type="button" class="btn sm primary" id="gps-bridge-connect" style="margin-left:auto" onclick="gpsBridgeConnect()" title="Start the GPS bridge with this port and speed - one attempt">Connect</button>
             </div>
           </div>
           <div id="gps-details" style="font-size:12px;color:#9aa6b4;line-height:1.8;margin-top:4px"></div>
@@ -21761,29 +21762,31 @@ pacman -S --needed mingw-w64-ucrt-x86_64-fdk-aac`,
   // ============================================================================
   // GPS BRIDGE (added in the Dreikor17 fork, 2026-11-29; docs/dev/gps-bridge.md)
   // ----------------------------------------------------------------------------
-  // Windows: while KrakenPi GPS is the location source the receiver runs a GPS
-  // bridge (src/gps_bridge.cpp, windows/gps_bridge.ps1) that finds the USB GPS
-  // and serves it as gpsd. Its state comes in the system status every second
-  // ("gps":{"bridge":{...}}; no "bridge" key on Linux or an older receiver:
-  // the block stays hidden). Device says what it found; when it found nothing
-  // (or the user presses Change) Port / Baud / Connect pick the GPS - sent as
-  // GPS_DEVICE:auto or GPS_DEVICE:COM5,9600, which starts the bridge afresh.
-  // The picker is drawn from the receiver's state, never ahead of it.
+  // Windows: with KrakenPi GPS the location source, the receiver runs a GPS
+  // bridge (src/gps_bridge.cpp, windows/gps_bridge.ps1) when Connect asks -
+  // never by itself at start (the user's choice) - which finds the USB GPS (or
+  // uses the port / speed chosen) and serves it as gpsd. Its state comes in
+  // the system status every second ("gps":{"bridge":{...}}; no "bridge" key on
+  // Linux or an older receiver: the block stays hidden). Device says the state,
+  // the line under it why something failed. Port / Baud start at Auto / Auto
+  // (nothing is saved); Refresh lists the COM ports again (GPS_PORTS), Connect
+  // sends GPS_CONNECT:auto or GPS_CONNECT:COM5,9600 - one attempt. What is
+  // shown comes from the receiver's state; the lists keep the user's choice.
   // ============================================================================
-  let gpsBridgePickOpen = false;   // this page's Change press (closed by Connect)
   const GPS_BRIDGE_STATES = {
+    idle:      ['Not connected', '#8d98a6'],
     starting:  ['Starting', '#e3a842'],
     searching: ['Searching', '#e3a842'],
     running:   ['', '#40ae67'],
     lost:      ['Unplugged - waiting', '#e3a842'],
-    failed:    ['Auto-detect failed', '#fb8d85'],
+    failed:    ['Not found', '#fb8d85'],
     busy:      ['Port 2947 in use', '#fb8d85'],
     stopped:   ['Bridge ended', '#fb8d85'],
   };
   function gpsBridgeRender(b) {
     const box = $id('gps-bridge');
     if (!box) return;
-    if (!b || !b.available || !b.wanted) { box.style.display = 'none'; gpsBridgePickOpen = false; return; }
+    if (!b || !b.available || !b.wanted) { box.style.display = 'none'; return; }
     box.style.display = '';
     const at = b.port ? b.port + (b.baud ? ' · ' + b.baud + ' baud' : '') : '';
     let [text, colour] = GPS_BRIDGE_STATES[b.state] || [b.state || '-', '#707883'];
@@ -21793,30 +21796,26 @@ pacman -S --needed mingw-w64-ucrt-x86_64-fdk-aac`,
     const st = $id('gps-bridge-state');
     const html = `<span style="color:${colour}" title="${escapeHtml(b.message || text)}">${escapeHtml(text)}${b.state === 'searching' || b.state === 'starting' ? '…' : ''}</span>`;
     if (st && st.dataset.html !== html) { st.innerHTML = html; st.dataset.html = html; }   // written when it changed (a title survives)
-    const needPick = b.state === 'failed' || b.state === 'busy' || b.state === 'stopped';
     // why, in words, when something is wrong (a hover tip alone hid it: the first field test had to guess)
     const why = $id('gps-bridge-why');
     if (why) {
-      const w = (needPick || b.state === 'lost') ? (b.message || '') : '';
+      const bad = b.state === 'failed' || b.state === 'busy' || b.state === 'stopped' || b.state === 'lost';
+      const w = bad ? (b.message || '') : '';
       if (why.textContent !== w) why.textContent = w;   // text, not HTML: device names come from Windows
     }
-    const pick = $id('gps-bridge-pick'), change = $id('gps-bridge-change');
-    if (pick) pick.style.display = (needPick || gpsBridgePickOpen) ? '' : 'none';
-    if (change) change.style.display = (needPick || gpsBridgePickOpen) ? 'none' : '';
-    // the port list: Auto, the receiver's COM ports (their Windows names), and the set one if it is gone
+    const rf = $id('gps-bridge-refresh');
+    if (rf) { rf.disabled = !!b.listing; rf.textContent = b.listing ? 'Refreshing…' : 'Refresh'; }
+    // the port list: Auto and the receiver's COM ports (their Windows names); the user's choice kept
     const sel = $id('gps-bridge-port');
     if (sel && document.activeElement !== sel) {
-      const ports = (b.ports || []).slice();
-      if (b.set_port && !ports.some(p => p.port === b.set_port)) ports.push({ port: b.set_port, name: b.set_port + ' (not plugged in)' });
+      const ports = b.ports || [];
       const opts = '<option value="">Auto</option>' + ports.map(p =>
         `<option value="${escapeHtml(p.port)}">${escapeHtml(p.name && p.name !== p.port ? p.name : p.port)}</option>`).join('');
-      const key = opts + '|' + (b.set_port || '');
-      if (sel.dataset.key !== key) {
+      if (sel.dataset.opts !== opts) {
+        const keep = sel.value;
         sel.innerHTML = opts;
-        sel.value = b.set_port || '';
-        sel.dataset.key = key;
-        const bd = $id('gps-bridge-baud');
-        if (bd && document.activeElement !== bd) bd.value = String(b.set_baud || 0);
+        sel.dataset.opts = opts;
+        sel.value = ports.some(p => p.port === keep) ? keep : '';   // a port that is gone: back to Auto
         gpsBridgeBaudState();
       }
     }
@@ -21824,20 +21823,16 @@ pacman -S --needed mingw-w64-ucrt-x86_64-fdk-aac`,
   // Auto finds the speed too: the baud list only counts for a chosen port
   function gpsBridgeBaudState() {
     const sel = $id('gps-bridge-port'), bd = $id('gps-bridge-baud');
-    if (sel && bd) bd.disabled = !sel.value;
+    if (!sel || !bd) return;
+    bd.disabled = !sel.value;
+    if (!sel.value) bd.value = '0';
   }
-  function gpsBridgeOpenPick() {
-    gpsBridgePickOpen = true;
-    const pick = $id('gps-bridge-pick'), change = $id('gps-bridge-change');
-    if (pick) pick.style.display = '';
-    if (change) change.style.display = 'none';
-  }
+  function gpsBridgeRefresh() { send('GPS_PORTS'); }
   function gpsBridgeConnect() {
     const sel = $id('gps-bridge-port'), bd = $id('gps-bridge-baud');
     if (!sel) return;
     const port = sel.value;
-    send('GPS_DEVICE:' + (port ? port + ',' + ((bd && bd.value) || '0') : 'auto'));
-    gpsBridgePickOpen = false;
+    send('GPS_CONNECT:' + (port ? port + ',' + ((bd && bd.value) || '0') : 'auto'));
   }
 
   // System status bar update function

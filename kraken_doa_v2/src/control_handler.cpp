@@ -344,6 +344,9 @@ static bool is_query_command(string_view msg) {
            msg.starts_with("ARRAY_CAL") ||     // ✈ array calibration: {"array_cal":...} broadcasts
            msg.starts_with("RECORDER_") ||     // 📼 recorder: {"recorder":...} / {"recordings":...} broadcasts
            msg.starts_with("AUDIO_VFO:") ||    // 🔊 VFOs heard: decimator_info broadcasts
+           // Changed in the Dreikor17 fork: the Windows GPS bridge's Connect / Refresh - actions,
+           // never saved; their result rides in the system status (gps.bridge)
+           msg.starts_with("GPS_CONNECT:") || msg == "GPS_PORTS" ||
            // 🗣 Voice to Text actions: {"voice2text":...} / decimator_info broadcasts
            msg.starts_with("VOICE2TEXT_VFO:") || msg.starts_with("VOICE2TEXT_DOWNLOAD:") ||
            msg.starts_with("VOICE2TEXT_LOBE:") ||
@@ -373,7 +376,6 @@ static bool is_replayed_command(string_view msg) {
         "BIN_DOA:",   // 🎨 bearing spectrum
         "SIGCLASS:",  // Signal ID (the pages draw the {"sigclass"} state)
         "STATION_ID:", "STATION_COLOR:", "LOCATION_SOURCE:", "STATIC_LOCATION:",
-        "GPS_DEVICE:",   // Changed in the Dreikor17 fork: the Windows GPS bridge's device
         "LOG_INTERVAL:", "LOG_FORMAT:",
         "WEB_MAPPER:", "WEB_MAPPER_MODE:", "WEB_MAPPER_KEY:",
         "WEB_MAPPER_URL:", "WEB_MAPPER_WS_PORT:",
@@ -1968,15 +1970,21 @@ void ControlHandler::handle_message_impl(string_view message) {
         else throw CommandRejected("location source must be static, gps or mobile");
         station_info.setSource(ls);
         // Changed in the Dreikor17 fork (2026-11-29): on Windows the receiver's GPS is the GPS
-        // bridge, run while this source is selected (gps_bridge.hpp; nothing on Linux)
+        // bridge, which runs after the page's Connect while this source is selected - another
+        // source stops it (gps_bridge.hpp; nothing on Linux)
         gpsbridge::set_wanted(ls == LocationSource::GPS);
         cout << "Location source set to '" << src << "'" << endl;
     }
-    else if (message.starts_with("GPS_DEVICE:")) {
-        // Added in the Dreikor17 fork (2026-11-29): the Windows GPS bridge's device (gps_bridge.hpp) -
-        // "auto" (find the COM port that sends NMEA) or "COM<n>,<baud>" (baud 0 = try the usual
-        // speeds). Persisted and replayed; every one starts the bridge afresh (the page's Connect)
-        const string v(message.substr(11));
+    else if (message == "GPS_PORTS") {
+        // Added in the Dreikor17 fork (2026-11-29): the page's Refresh - the COM ports listed again
+        gpsbridge::refresh_ports();
+    }
+    else if (message.starts_with("GPS_CONNECT:")) {
+        // Added in the Dreikor17 fork (2026-11-29): the page's Connect (gps_bridge.hpp) - "auto" (find
+        // the COM port that sends NMEA) or "COM<n>,<baud>" (baud 0 = try the usual speeds). An action:
+        // never saved or replayed, so a start is at Auto / Auto and nothing runs until Connect (the
+        // user's choice); every one starts the bridge afresh, one attempt
+        const string v(message.substr(12));
         string port;
         int baud = 0;
         if (v != "auto") {
@@ -1991,11 +1999,10 @@ void ControlHandler::handle_message_impl(string_view message) {
                 baud = std::stoi(b);
                 ok = baud == 0 || baud == 4800 || baud == 9600 || baud == 19200 || baud == 38400 || baud == 57600 || baud == 115200;
             }
-            if (!ok) throw CommandRejected("GPS_DEVICE must be auto or COM<n>,<baud> (0, 4800, 9600, 19200, 38400, 57600 or 115200)");
-            g_applied_cmd = "GPS_DEVICE:" + port + "," + std::to_string(baud);
+            if (!ok) throw CommandRejected("GPS_CONNECT must be auto or COM<n>,<baud> (0, 4800, 9600, 19200, 38400, 57600 or 115200)");
         }
-        gpsbridge::set_device(port, baud);
-        cout << "GPS device: " << (port.empty() ? string("auto-detect") : port + (baud ? " at " + std::to_string(baud) + " baud" : " (any speed)")) << endl;
+        gpsbridge::connect(port, baud);
+        cout << "GPS connect: " << (port.empty() ? string("Auto") : port + (baud ? " at " + std::to_string(baud) + " baud" : " (any speed)")) << endl;
     }
     else if (message.starts_with("STATIC_LOCATION:")) {
         // Format: <lat>,<lon>,<heading>. A malformed value throws in stod and is

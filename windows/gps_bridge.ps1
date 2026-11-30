@@ -15,16 +15,16 @@
 #   gps.bat -Replay file.nmea   play a recorded NMEA file instead of a GPS (tests)
 #   gps.bat -Stop               stop a running bridge
 #
-# kraken_doa starts it itself while the location source is the receiver's GPS
-# (src/gps_bridge.cpp: -Managed -StatusFile <file> -LogFile <file>, with no window)
-# and stops it when the source changes or kraken_doa ends; the page's Station
-# Information shows the state it writes (searching / running / lost / failed /
-# busy, why, and the COM ports for the port picker). Managed, a search that finds
-# nothing is tried again every 10 s (a GPS plugged in later, a port another
-# program let go of). A port in use is waited for a few seconds before it counts
-# as in use. -Auto: quiet when a bridge already runs. The port and speed that
-# worked are remembered (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and tried
-# first. A GPS unplugged while it runs is waited for on the same port. kraken_doa
+# kraken_doa runs it when the page's Connect asks (src/gps_bridge.cpp: -Managed
+# -StatusFile <file> -LogFile <file>, with no window) - never by itself at launch -
+# and stops it when the location source changes or kraken_doa ends; Refresh runs
+# -List -StatusFile <file> for the port list. The page's Station Information shows
+# the state it writes (searching / running / lost / failed / busy, why, and the
+# COM ports). One attempt per Connect: a search that finds nothing says why and
+# ends. A port in use is waited for a few seconds before it counts as in use.
+# -Auto: quiet when a bridge already runs. The port and speed that worked are
+# remembered (%LOCALAPPDATA%\KrakenSDR\gps_bridge.json) and tried first by Auto.
+# A GPS unplugged while it runs is waited for on the same port. kraken_doa
 # connects by itself (it retries every few seconds). Ctrl+C stops it.
 param(
     [string]$Port = '',
@@ -158,6 +158,9 @@ if ($List) {
     if (-not $ports) { Say 'No COM ports.' }
     $ports | ForEach-Object { Say ("  {0,-6} {1}{2}" -f $_.Port, $_.Name, $(if ($_.LooksGps) { '   (looks like a GPS)' } else { '' })) }
     if ($mem -and $mem.Port) { Say "  (last used: $($mem.Port) at $($mem.Baud) baud)" }
+    # -List -StatusFile <file>: the ports for kraken_doa's port list (its Refresh), in the status
+    # file's format - only listed, none opened
+    if ($StatusFile) { Write-Status 'listed' }
     exit 0
 }
 
@@ -220,18 +223,17 @@ if ($Replay) {
         $script:why = $reasons -join '; '
         return $false
     }
-    $retry = $false
-    while ($true) {
-        if (Find-Gps $retry) {
-            try { $src = Open-Port $srcName $Baud; break }
-            catch { $script:why = "$srcName sent NMEA but could not be opened again (in use?)"; $script:srcName = '' }
-        }
-        $again = if ($Managed) { ' - trying again every 10 s' } else { '' }
-        Write-Status 'failed' $Port $(if ($Port) { $Baud } else { 0 }) ($script:why + $again)
-        Say "Error: no GPS found - $($script:why)$again"
-        if (-not $Managed) { Say 'Check the GPS is plugged in and in NMEA mode (gps.bat -List), or name it: gps.bat -Port COM5'; exit $FailCode }
-        $retry = $true
-        Start-Sleep -Seconds 10
+    # One attempt (the user's choice 2026-11-29: they press Connect again after fixing what the
+    # failure names - no retrying behind their back)
+    if (Find-Gps $false) {
+        try { $src = Open-Port $srcName $Baud }
+        catch { $script:why = "$srcName sent NMEA but could not be opened again (in use?)"; $script:srcName = '' }
+    }
+    if (-not $src) {
+        Write-Status 'failed' $Port $(if ($Port) { $Baud } else { 0 }) $script:why
+        Say "Error: no GPS found - $($script:why)"
+        if (-not $Managed) { Say 'Check the GPS is plugged in and in NMEA mode (gps.bat -List), or name it: gps.bat -Port COM5' }
+        exit $FailCode
     }
     Say "==> GPS on $srcName at $Baud baud"
     Write-Status 'running' $srcName $Baud
