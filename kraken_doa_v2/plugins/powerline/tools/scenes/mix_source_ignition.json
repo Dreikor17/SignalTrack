@@ -1,8 +1,12 @@
-{"rf_hz": 325e6, "seconds": 18, "channels": 5, "radius_m": 0.3188, "seed": 17, "noise_lsb": 4.0,
- "rx": {"bw_hz": 2.0e6, "ring_db": -15, "ring_us": 1.0, "ring_hz": 4e5},
+{"rf_hz": 325000000.0,
+ "seconds": 18,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 17,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0, "ring_db": -15, "ring_us": 1.0, "ring_hz": 400000.0},
  "line": {"hz": 60, "sigma_mhz": 16.5, "tau_s": 20},
+ "decoder_opts": {"confirm": "5"},
  "sources": [
-  {"name": "pole-A", "kind": "gap", "bearing": 60, "level_db": 18, "phase_deg": 0,
-   "pos": {"sparks": [2, 4], "lead_ms": -0.3, "width_ms": 1.0},
-   "neg": {"sparks": [1, 3], "lead_ms": -0.2, "width_ms": 0.8, "rel_db": -3}},
+  {"name": "pole-A", "kind": "gap", "bearing": 60, "level_db": 18, "phase_deg": 0, "pos": {"sparks": [2, 4], "lead_ms": -0.3, "width_ms": 1.0}, "neg": {"sparks": [1, 3], "lead_ms": -0.2, "width_ms": 0.8, "rel_db": -3}},
   {"name": "idle-V8-1800rpm", "kind": "ignition", "bearing": 10, "level_db": 24, "rate_hz": 120, "wander_pct": 1.0, "wander_tau_s": 2}]}

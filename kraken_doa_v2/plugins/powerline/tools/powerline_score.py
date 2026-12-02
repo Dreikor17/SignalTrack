@@ -45,14 +45,18 @@ def main():
     base = sys.argv[1].rsplit('.', 1)[0]
     tr = json.load(open(base + '.truth.json'))
     S = int(tr['samples'])
-    sp, gr, holds, L = [], [], [], []
+    sp, gr, holds, L, T = [], [], [], [], []
     for line in open(sys.argv[2]):
         f = line.strip().split(',')
         if f[0] == 'S':
             sp.append((int(f[1]), float(f[4]), float(f[11]), f[12], int(f[8])))
         elif f[0] == 'G':
             gr.append((int(f[1]), int(f[2]), int(f[3]),
-                       int(f[7]) if len(f) > 9 else 0, int(f[8]) if len(f) > 9 else 0, int(f[9]) if len(f) > 9 else 0))
+                       int(f[7]) if len(f) > 9 else 0, int(f[8]) if len(f) > 9 else 0, int(f[9]) if len(f) > 9 else 0,
+                       int(f[10]) if len(f) > 10 else 0))
+        elif f[0] == 'T':
+            T.append(dict(k=int(f[1]), key=int(f[2]), num=int(f[3]), state=int(f[4]), rate=float(f[5]),
+                          n=float(f[6]), sd=float(f[9]), why=','.join(f[16:])))
         elif f[0] == 'H':
             holds.append((int(f[1]), int(f[2]), f[3]))
         elif f[0] == 'L':
@@ -72,8 +76,27 @@ def main():
     dn = np.array([g[2] for g in gr])
     dc = np.array([g[4] for g in gr], bool)
     di = np.array([g[5] for g in gr], bool)
+    dk = np.array([g[6] for g in gr], np.int64)
     order = np.argsort(da)
-    da, db_, dn, dc, di = da[order], db_[order], dn[order], dc[order], di[order]
+    da, db_, dn, dc, di, dk = da[order], db_[order], dn[order], dc[order], di[order], dk[order]
+    # which true gap source a detected group belongs to: its first (else last)
+    # spark against every source's sparks - two sources firing at the same
+    # instant from two places overlap in time, not in their sparks
+    det_src = np.full(len(da), -1)
+    tp, ts = [], []
+    for si, s in enumerate(tr['sources']):
+        if s['kind'] == 'gap':
+            tp += [v[0] for v in s['sparks']]
+            ts += [si] * len(s['sparks'])
+    if tp:
+        o = np.argsort(tp)
+        tp = np.array(tp, np.int64)[o]
+        ts = np.array(ts)[o]
+        for col in (da, db_):
+            j = np.clip(np.searchsorted(tp, col), 1, len(tp) - 1)
+            best = np.where(np.abs(col - tp[j - 1]) <= np.abs(tp[j] - col), j - 1, j)
+            hit = np.abs(tp[best] - col) <= 2
+            det_src = np.where((det_src < 0) & hit, ts[best], det_src)
     first_lock = next((l['k'] for l in L if l['locked'] and l['k'] >= guard_end), None)
     out = {'live_s': round(live_s, 2)}
     print('%.2f s scored (%.2f s held: %s)' % (live_s, held.sum() / FS,
@@ -90,11 +113,12 @@ def main():
         return np.where(np.abs(cand[best] - t) <= tol, best, -1)
 
     tol = int(0.1e-3 * FS)
-    gap_idx, gap_groups = [], []
+    gap_idx, gap_groups, gap_names = [], [], []
     det_true = np.zeros(len(da), bool)      # detected groups that overlap a true gap group
-    for s in tr['sources']:
+    for si, s in enumerate(tr['sources']):
         if s['kind'] != 'gap':
             continue
+        gap_names.append((si, s['name']))
         t = np.array([v[0] for v in s['sparks']], np.int64)
         tl = np.array([v[1] for v in s['sparks']])
         live = ~held[np.clip(t, 0, S - 1)]
@@ -229,6 +253,51 @@ def main():
             print('  jump found at %.2f s: %+.2f ms' % (true_t(k), ms))
         out['jumps'] = len(jumps)
 
+    # --- the sources (stages 6-7) ------------------------------------------------
+    if T:
+        nums = {}        # key -> (its number, when first numbered)
+        for t in T:
+            if t['num'] > 0 and t['key'] not in nums:
+                nums[t['key']] = (t['num'], t['k'])
+        names = dict(gap_names)
+        print('sources numbered: %d' % len(nums))
+        out['sources'] = len(nums)
+        out['source_detail'] = []
+        for key, (num, k0) in sorted(nums.items(), key=lambda x: x[1][0]):
+            mine = dk == key
+            srcs = det_src[mine]
+            n = int(mine.sum())
+            if n:
+                vals, cnt = np.unique(srcs, return_counts=True)
+                top = vals[np.argmax(cnt)]
+                purity = cnt.max() / n
+            else:
+                top, purity = -1, 0.0
+            lab = names.get(int(top), 'no gap source') if top >= 0 else 'no gap source'
+            print('  #%d (key %d): numbered at %.1f s, %d groups, %.1f %% from %s' % (
+                num, key, true_t(k0), n, 100 * purity, lab))
+            out['source_detail'].append({'num': num, 'truth': lab, 'purity': round(float(purity), 4), 'groups': n,
+                                         'at_s': round(true_t(k0), 1)})
+        # every true source: its recurring groups after it was numbered - how many under its number
+        for si, name in gap_names:
+            mine = (det_src == si) & dc
+            keys = dk[mine & (dk > 0)]
+            cand = [k for k in set(keys.tolist()) if k in nums]
+            if not cand:
+                print('  %s: NEVER numbered' % name)
+                continue
+            main = max(cand, key=lambda k: int((keys == k).sum()))
+            after = mine & (da >= nums[main][1])
+            share = float((dk[after] == main).mean()) if after.sum() else 0.0
+            print('  %s -> #%d: %.1f %% of its recurring groups after that under #%d' % (name, nums[main][0], 100 * share,
+                                                                                    nums[main][0]))
+            out['complete ' + name] = round(share, 4)
+        last = {}
+        for t in T:
+            last[t['key']] = t
+        tent = [t for t in last.values() if t['num'] == 0]
+        if tent:
+            print('  tentative at the end: %s' % '; '.join('key %d %.0f/s %s' % (t['key'], t['rate'], t['why']) for t in tent[:4]))
     rej = why[~ok & ~held[np.clip(pos, 0, S - 1)]]
     if len(rej):
         u, c = np.unique(rej, return_counts=True)

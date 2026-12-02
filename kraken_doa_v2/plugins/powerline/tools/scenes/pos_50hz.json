@@ -1,8 +1,11 @@
-{"rf_hz": 325e6, "seconds": 15, "channels": 5, "radius_m": 0.3188, "seed": 15, "noise_lsb": 4.0,
- "decoder_opts": {"line": "50"},
- "rx": {"bw_hz": 2.0e6, "ring_db": -15, "ring_us": 1.0, "ring_hz": 4e5},
+{"rf_hz": 325000000.0,
+ "seconds": 20,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 15,
+ "noise_lsb": 4.0,
+ "decoder_opts": {"line": "50", "confirm": "5"},
+ "rx": {"bw_hz": 2000000.0, "ring_db": -15, "ring_us": 1.0, "ring_hz": 400000.0},
  "line": {"hz": 50, "sigma_mhz": 16.5, "tau_s": 20},
  "sources": [
-  {"name": "pole-50Hz", "kind": "gap", "bearing": 100, "level_db": 19, "phase_deg": 0,
-   "pos": {"sparks": [2, 4], "lead_ms": -0.4, "width_ms": 1.2},
-   "neg": {"sparks": [2, 3], "lead_ms": -0.3, "width_ms": 1.0}}]}
+  {"name": "pole-50Hz", "kind": "gap", "bearing": 100, "level_db": 19, "phase_deg": 0, "pos": {"sparks": [2, 4], "lead_ms": -0.4, "width_ms": 1.2}, "neg": {"sparks": [2, 3], "lead_ms": -0.3, "width_ms": 1.0}}]}

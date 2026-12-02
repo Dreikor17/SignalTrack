@@ -1,0 +1,104 @@
+// Added in the Dreikor17 fork of krakensdr_suite (not part of the KrakenRF
+// original). MIT licence: see LICENSE in this folder.
+//
+// Stages 6-7 of the power-line noise detector: the recurring groups (stage
+// 4) while the mains phase is known (stage 5) become SOURCES - each one where
+// its groups gather in the half-cycle and about where they come from - and a
+// source is numbered only once it has lasted (persistence) and looks like
+// gap noise (structure): 2+ sparks a group, its groups within a narrow part
+// of the half-cycle (a dead zone round the zero crossings), and a lone spark
+// that wanders (a dimmer or a rectifier fires at one instant, to the us).
+#pragma once
+
+#include "spark.hpp"
+
+#include <array>
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <vector>
+
+namespace pl {
+
+// a recurring group as stages 6-7 see it
+struct GroupInfo {
+    double t = 0;          // its middle (s, the plugin's clock)
+    double fold = 0;       // where in the half-cycle (0..1)
+    int n = 0;
+    double span_s = 0;     // first to last spark
+    float level_db = 0;    // its strongest spark
+    int m = 0;
+    bool has_v = false;
+    std::array<cf, MAXM> v{};
+    std::vector<float> spark_f1;   // its sparks: where in the whole cycle (0..1) ...
+    std::vector<float> spark_db;   // ... and how strong (dB over the floor)
+};
+
+struct Source {
+    int key = 0;           // internal, from creation
+    int num = 0;           // shown: 1, 2 ... once confirmed (0 = tentative)
+    int state = 0;         // TENTATIVE, CONFIRMED, QUIET
+    double created = 0, confirmed_at = 0, last = 0, quiet_at = 0;
+    double centre = 0;     // where its groups gather in the half-cycle
+    double sd_fold = 0;    // their spread (of the half-cycle)
+    bool anchored = true;  // false after a new phase reference, until its groups place it again
+    std::vector<double> reanchor;   // folds of the groups that placed it again
+    int m = 0;
+    bool has_v = false;
+    std::array<cf, MAXM> v{};    // about where they come from (follows slowly: driving)
+    std::deque<GroupInfo> recent;            // the last 10 s of its groups
+    std::deque<std::pair<int64_t, int>> secs;  // groups per whole second of the clock, the last 60 s
+    // from recent, every tick
+    double rate = 0;       // groups / s (the last 2 s)
+    float n_med = 0;       // sparks a group (median)
+    double span_ms = 0;    // its groups' span (median)
+    double sd_us = 0;      // its groups' spread round the centre (the lock's own phase noise included)
+    double jitter_us = 0;  // its timing from cycle to cycle: sd of t(k+2) - 2 t(k+1) + t(k) a cycle apart, / sqrt 6
+    double occupancy = 0;  // the share of the half-cycle 90 % of its groups lie in
+    float level = 0;       // median level of its groups' strongest sparks
+    double duty = 0;       // share of the last 60 s (or its life) with groups
+    double persist = 0;    // share of its seconds with groups (up to confirm_s)
+    bool structure = false;
+    bool tight = false;    // its groups' sparks are us apart (restrikes?)
+    std::string why;       // why not (yet) confirmed
+};
+
+class Sources {
+public:
+    enum { TENTATIVE = 0, CONFIRMED = 1, QUIET = 2 };
+    void configure(const Params& p) {
+        p_ = p;
+        reset();
+    }
+    void set_params(const Params& p) { p_ = p; }
+    void reset();
+    // a new phase reference: every source must be placed in it again
+    void unanchor();
+    // a recurring group while the phase is known: the key of the source it joined (0 = none)
+    // may_pool: a group no source takes may start a new one (only while locked:
+    // a phase running on blind would put an old source in a new place)
+    int add(const GroupInfo& g, bool may_pool);
+    // the detector is held now (calibration, a guard): nobody goes quiet or is
+    // dropped for it, and its seconds don't count against persistence
+    void hold(double now);
+    // the phase jumped (set right now): the groups placed since `since` were
+    // placed wrongly - out of the pool, and no new source from them
+    void jumped(double since);
+    // once a second: features, numbering, quiet / back, new sources; lines for the event log
+    void tick(double now, bool locked, std::vector<std::string>& events);
+    const std::deque<Source>& list() const { return src_; }
+    int confirmed() const;
+    int tentative() const;
+
+private:
+    void features(Source& s, double now, bool locked);
+    void create(double now);
+    Params p_;
+    std::deque<Source> src_;
+    std::deque<GroupInfo> pool_;
+    double hold_until_ = -1e9;
+    std::deque<int64_t> held_secs_;   // whole seconds the detector was held in
+    int next_key_ = 1, next_num_ = 1;
+};
+
+}  // namespace pl

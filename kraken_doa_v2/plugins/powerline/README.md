@@ -12,10 +12,11 @@ is a detector that stays silent until a source is confirmed by that pattern,
 gives every source its own ID and hands the receiver only that source's
 spark samples, so every bearing comes from the sparks alone.
 
-**Status: M2 - sparks, groups and the mains lock.** It finds sparks, groups
-them, keeps the groups that come back every mains cycle and locks onto the
-mains they keep step with; it does not yet confirm sources, name them or
-give bearings, and it never calls `valid()`. The milestones (M0 test scenes .. M6 live beside a Radar
+**Status: M3 - sources.** It finds sparks, groups them, keeps the groups that
+come back every mains cycle, locks onto the mains they keep step with, and
+turns them into numbered sources - each with a table row and a one-cycle
+plot. It does not give bearings yet: no talkers, and it never calls
+`valid()`. The milestones (M0 test scenes .. M6 live beside a Radar
 Engineers M330) and the reasoning behind every stage are in the build plan
 and the research report it rests on (kept outside the repository).
 
@@ -30,17 +31,30 @@ and the research report it rests on (kept outside the repository).
 - Options: **Spark threshold** (dB over the floor of the strongest antenna,
   default 13); **Mains** (60 / 50 Hz); **Single-spark sources** (Off: a
   group needs 2+ sparks to count - On finds more sources, and more false
-  ones).
+  ones); **Confirm after** (5-60 s, default 10: how long a source must last
+  before it gets a number); **Keep quiet sources** (10 min - 24 h, default
+  30 min).
+
+**Sources table**: Source (#1, #2 ...), State (active / quiet), Groups/s,
+Sparks/group, Span ms (first to last spark of a group), Phase ms (where in
+the half-cycle, against the lowest-numbered source: sources on phases A / B
+/ C are 2.78 ms apart, across a delta-wye 1.39 ms), Jitter us (its timing
+from cycle to cycle), Level dB, Duty (share of the last minute it was
+there), Flags ("sparks us apart (restrikes?)"; "placing it again" after a
+new phase reference). **Plots** (up to 4, the busiest sources): each
+source's sparks over one mains cycle in the last 2 s - what a signature
+analyser shows (where the cycle starts is arbitrary).
 
 Facts: Mode, Noise floor (dBFS), Status (listening / holding), Sparks per
 second (and the candidate events they came from), Groups per second (2+
 sparks / single), Recurring groups per second (and how many in step with
 the lock), Mains (the frequency locked, or the best one and its p-value),
-Rejected per second by check, Clipping (% of samples), Calibration holds,
-Load (% of a core). Events: the lock found / lost, a phase jump set right,
+Sources (confirmed / tentative), Rejected per second by check, Clipping (%
+of samples), Calibration holds, Load (% of a core). Events: the lock found
+/ lost, a phase jump set right, a source confirmed / quiet / back,
 calibration noise, clipping.
 
-## Stages built (M1, M2)
+## Stages built (M1, M2, M3)
 
 All counted in the plugin's own sample clock; processed in chunks of 2^15
 samples (13.65 ms), handed on one chunk late (a calibration that starts in
@@ -53,7 +67,9 @@ a chunk's tail drops that chunk too).
 | 2 checks | Candidates <= 4 samples apart = one event. Width (samples within 10 dB of the peak, first to last) <= 6; extent (first to last candidate) <= 24. One source: the top eigenvalue of the event's own covariance >= 0.8 of its trace. Even: the strongest antenna <= 10 dB over the median one. Broadband (events >= 20 dB): the excess spectrum of 16 samples on the strongest antenna, 11 central bins, geometric / arithmetic mean >= 0.6 (true sparks in the scenes: 1st percentile 0.77). A clipped event keeps its timing, never its samples | `merge_gap`, `max_width`, `max_extent`, `rank1_min`, `balance_max_db`, `flat_min_db`, `flat_min` |
 | 3 groups | Sparks <= 2.2 ms apart, a group spanning <= 2.5 ms (US 5,657,244) - **and from the same direction**: a spark joins a group only if \|u^H v\|^2 of its principal vector and the group's is >= 0.7; up to 4 groups gathered at once. Sources whose groups overlap in time (phases 60 degrees apart are 2.8 ms apart) stay apart, and so do two single impulses from two places (dimmers firing 0.7 ms apart, which made 120 two-spark groups a second without it). Clipped sparks / one antenna: by time alone | `group_gap_s`, `group_max_s`, `group_sim_min`, `group_open_max` |
 | 4 recurrence | A group of 2+ sparks counts only if, in >= 5 of the last 8 mains cycles, a group (single-spark ones too) sat within 0.4 ms of one cycle earlier - from the same direction (\|v^H v\|^2 >= 0.7). The cycle: the locked mains, else the nominal one. No mains reference (US 5,657,244's own rule) | `rec_tol_s`, `rec_cycles`, `rec_hits_min` |
-| 5 mains lock | Every 0.5 s on the recurring groups of the last 3 s (>= 20 of them over >= 1 s): their times folded at twice the mains, Z^2_4 searched over 59.90-60.10 Hz (49.90-50.10) in 2.5 mHz steps, parabola-refined. A pass: p x 81 (the frequencies tried) < 1e-6, each half of the window on its own p < 1e-3, the best NOT at the end of the range (the real peak lies outside it), and within 15 mHz of the last frequency accepted (more the longer since: 15 mHz a step, at most 60 mHz - the grid drifts a few mHz a second, an engine near 120 sparks / s leaps). Locked after 3 passes in a row; lost after 2 failures (a window short of groups after a hold or a jump is excused). Tracked: a continuous phase at the frequency locked; every step the last 0.5 s of groups folded on it against a reference histogram (64 bins per half-cycle) - a shift is nudged half back (a PLL), one of >= 6 bins (0.78 ms) is a JUMP (samples the plugin never got): set right at once, the groups before it dropped from the search. Held (calibration, a guard): the lock is kept, the phase goes on. In step: a recurring group whose fold bin (+-1) holds >= 20 % of the reference's peak | `line_hz`, `lock_*`, `jump_bins`, `instep_frac` |
+| 5 mains lock | Every 0.5 s on the recurring groups of the last 3 s (>= 20 of them over >= 1 s): their times folded at twice the mains, Z^2_4 searched over 59.90-60.10 Hz (49.90-50.10) in 2.5 mHz steps, parabola-refined. A pass: p x 81 (the frequencies tried) < 1e-6, each half of the window on its own p < 1e-3, the best NOT at the end of the range (the real peak lies outside it), and within 15 mHz of the last frequency accepted (more the longer since: 15 mHz a step, at most 60 mHz - the grid drifts a few mHz a second, an engine near 120 sparks / s leaps). Locked after 3 passes in a row; lost after 2 failures (a window short of groups after a hold or a jump is excused). Tracked: a continuous phase at the frequency locked; every step the last 0.5 s of groups folded on it against a reference histogram (64 bins per half-cycle) - a shift is nudged half back (a PLL), one of >= 6 bins (0.78 ms) is a JUMP (samples the plugin never got): set right at once, the groups before it dropped from the search. Held (calibration, a guard): the lock is kept, the phase goes on. In step: a recurring group whose fold bin (+-1) holds >= 20 % of the reference's peak. A lock lost for less than 10 s keeps its phase (found again: the same reference, every source in its place); longer, a new reference | `line_hz`, `lock_*`, `jump_bins`, `instep_frac`, `phase_keep_s` |
+| 6 structure | Per source, over its last 5 s: sparks a group (median) >= 2 (unless Single-spark sources is On); 90 % of its groups within 30 % of the half-cycle (a dead zone round the zero crossings); not CLOCKWORK - jitter (the second difference of its times one mains cycle apart, MAD, / sqrt 6: free of the lock's own ~60 us phase noise and of drift) < 25 us together with lone sparks or sparks us apart (median gap < 20 us). Dimmers / rectifiers fire to the us (scenes: 1-5 us); gap groups wander (scenes: 105-175 us) | `src_occupancy_max`, `src_single_jitter_us`, `src_tight_us` |
+| 7 sources | While locked, each recurring group joins the source whose place in the half-cycle it is within max(0.33 ms, 3 sd of that source's groups, at most 0.67 ms) of AND whose direction it shares (\|v^H v\|^2 >= 0.5, ~35 degrees at 0.41 wavelength; followed slowly while driving) - an established source before a tentative one. Groups no source takes go to a 3 s pool: chained within 0.21 ms in the half-cycle, split by direction, >= 30 of them make a TENTATIVE source. Numbered (CONFIRMED) after `confirm` s (only while locked) when it was there (>= 3 groups) in >= 80 % of its seconds, has >= 10 groups / s and passes stage 6. QUIET after 5 s without groups, BACK at >= 10 / s, forgotten after `keep`. Its place follows its groups slowly (a third a second, only while locked: a phase that ran blind misplaces them). A tentative source within 0.33 ms of another, from the same direction (>= 0.8), is merged into it. Held seconds count neither way; held, nobody goes quiet or is dropped. A phase jump throws out the groups placed since it happened and any tentative source made only of them. A new phase reference: every source is placed again by its direction (>= 0.8) from its next 10 groups | `confirm_s`, `src_*`, `pool_s` |
 
 Changes from the plan's stages: the plugin is not told the array's
 geometry, so the spatial check is geometry-free (one source, even antennas)
@@ -61,7 +77,16 @@ rather than a fit to the array; grouping uses direction as well as time
 (the patent's detector had one antenna); the calibration hold needs a
 broadband rise; the recurrence's predecessor must come from the same
 direction; the lock needs its frequency inside the range, steady, three
-times in a row.
+times in a row; **a source is split by direction** (the plan kept bearing
+out of the fingerprint entirely - here direction only keeps two sources on
+one phase at two places apart, it never joins anything, and it follows a
+moving bearing); stage 6's "fires at one instant" test is the cycle-to-cycle
+jitter (the lock's own phase noise hid it) and also refuses multi-spark
+clockwork (an engine held at 1800 rpm: my inference, not from the
+research); the fingerprint is the place in the half-cycle, the direction
+and these statistics - not the plan's DBSCAN over every feature (simpler,
+and it separated every scene); the fingerprint library across retunes and
+the polarity asymmetry are left for M5.
 
 ## Tools (`tools/`)
 
@@ -80,7 +105,11 @@ times in a row.
   calibration noise, an engine held at exactly 120 sparks / s),
   `mix_source_calibration`, `mix_source_ignition` (a source beside an idling
   V8), `pos_50hz` (`decoder_opts`: line=50), `pos_jumps` (drops of 0.36,
-  1.32 and 0.50 half-cycles).
+  1.32 and 0.50 half-cycles), `pos_same_phase` (two sources on one phase at
+  60 and 200 degrees), `pos_cycling` (a source off from 14 to 20 s),
+  `neg_single_regular` (a dimmer and a rectifier with Single-spark sources
+  On). A scene's `decoder_opts` are passed as `--opt key=value` (most use
+  confirm=5 to stay short).
 
 5 antennas at 2.4 MHz are 24 MB/s as cu8: generate a scene, run it, delete
 it.
@@ -140,9 +169,41 @@ of this PC at 2.4 MHz x 5 antennas.
 | neg_ignition (V8 at 120 / s, 1 % wander; a car passing) | never locked - before the edge / steadiness / three-in-a-row rules it locked in 7 of 20 evaluations (p down to 3e-39, at 59.900 Hz: the end of the range) | 8.9 recurring / s, 0 in step |
 | neg_ignition_steady (an engine held at 120.00 sparks / s, 0.02 % wander) | **locks** (21 of 26) at 59.98 Hz | 38 in step / s |
 
-Known limits: an impulsive source held steadily at twice the mains (+-0.1
-Hz) - an engine at 1800 rpm held to 0.02 % - passes stages 4-5; stage 6's
-structure, stage 7's fingerprint and stage 9's consistency (and the bearing)
-are what can still refuse it. A carrier keying on and off (M1) costs time.
+The engine held at 120.00 sparks / s passes stages 4-5; M3's stage 6
+refuses it (below).
 
-Not covered yet: real recordings, a live receiver, Windows.
+**M3 (2026-12-01, this PC, as M1; 20 scenes, confirm 5 s unless said).**
+"Pure" = of the groups under a number, the share from its true source
+(matched by spark, so two sources firing at the same instant are told
+apart); "complete" = of a true source's recurring groups after it was
+numbered, the share under its number.
+
+| Scene | Sources numbered | Pure / complete |
+|---|---|---|
+| pos_one | 1, at 13.0 s (5 s guard + 2.6 s lock + ~0.5 s pool + 5 s) | 100 % / 100 % |
+| pos_three (confirm 10 s) | 3, at 18.0 s: A -> #1, C -> #2, B (one polarity) -> #3 | 100 % each / 99.2, 99.1, 98.9 % |
+| pos_same_phase (one phase, 60 and 200 degrees) | 2 | 99.9 % each / 99.3, 99.1 % |
+| pos_weak (13 dB) | 1 | 100 % / 99.7 % |
+| pos_50hz | 1 | 100 % / 100 % |
+| pos_drift_drops | 1 | 100 % / 93.5 % |
+| pos_jumps | 1 | 100 % / 86.2 % (the 0.5 s before each of three jumps is caught) |
+| pos_cycling (off 14-20 s) | 1: quiet at 20 s, BACK as #1 at 24 s (before the fixes: a second number for it) | 100 % / 75 % (no lock while it was away and until it locks again) |
+| mix_source_calibration | 1, at 16 s (calibration seconds don't count against it; before: never) | 100 % / 95.1 % |
+| mix_source_ignition | 1 (the V8: none) | 100 % / 100 % |
+| neg_noise, neg_calibration, neg_dimmer, neg_rectifier, neg_fence, neg_bursts, neg_hum_clip, neg_ignition | 0 (no lock) | - |
+| neg_single_regular (Single-spark sources On: a dimmer, a rectifier - the lock does lock on them) | **0**: clockwork, jitter 5 / 1 us (before the jitter test: 2 numbered - the spread round the lock showed ~66 us for both) | - |
+| neg_ignition_steady (an engine held at 120.00 / s) | **0**: clockwork, jitter 1 us, sparks us apart (before the rule: numbered, flagged "restrikes?") | - |
+
+Gap sources' jitter in the scenes: 105-175 us; the plugin's load: 4.5-6.9 %
+of a core.
+
+Known limits: the clockwork test is my inference (a real gap's groups
+wandering by ~100 us is what the scenes assume; the research has one
+handbook snippet calling a group's first impulse "very stable") - real
+recordings must confirm it, and a real source refused as clockwork would
+show in the T dump lines' `why`. A carrier keying on and off (M1) costs
+time. Same-phase sources from one direction (two poles in a line, seen end
+on) stay one source until M5's mixed-source check.
+
+Not covered yet: real recordings, a live receiver, Windows, a retune (the
+fingerprint library), bearings (M4).

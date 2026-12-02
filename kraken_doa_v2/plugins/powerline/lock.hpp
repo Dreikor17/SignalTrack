@@ -59,7 +59,8 @@ struct LockReport {
     double jump_ms = 0;            // the phase jump found (a drop), ms
 };
 
-// stage 5
+// stage 5 (a lost lock keeps its phase reference phase_keep_s: found again
+// within that, every source is where it was in the cycle)
 class MainsLock {
 public:
     void configure(const Params& p);
@@ -70,8 +71,15 @@ public:
     bool step(double now, bool held, LockReport& r);
     bool locked() const { return locked_; }
     double f() const { return f_; }
-    // where t lies in the half-cycle (0..1) on the tracked phase (locked)
+    // where t lies in the half-cycle (0..1) / the whole cycle on the tracked
+    // phase (phase_valid: locked, or lost less than phase_keep_s ago). The
+    // whole cycle's polarity is arbitrary - and after a jump of an odd number
+    // of half-cycles it is the other one
     double fold(double t) const;
+    double fold1(double t) const;
+    bool phase_valid() const { return phase_valid_; }
+    // a new phase reference (the sources' places in it start afresh)
+    int epoch() const { return epoch_; }
     // the group at t sits where the recurring groups gather (locked, with a reference)
     bool in_step(double t) const;
 
@@ -90,6 +98,11 @@ private:
     double f_ = 60;
     double f_t_ = 0, f_last_t_ = 0;          // when f_ / f_last_ were accepted
     double anchor_t_ = 0, anchor_ph_ = 0;   // fold(t) = frac(anchor_ph_ + 2 f_ (t - anchor_t_))
+    double anchor1_ = 0;                    // fold1(t) = frac(anchor1_ + f_ (t - anchor_t_))
+    bool phase_valid_ = false;
+    double lost_at_ = -1e9;
+    int epoch_ = 0;
+    void shift(double d);
     static constexpr int HB = 64;           // folded histogram bins over the half-cycle (0.13 ms at 60 Hz)
     std::array<float, HB> ref_{};
     bool have_ref_ = false;

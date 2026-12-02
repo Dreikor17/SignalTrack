@@ -1,5 +1,11 @@
-{"rf_hz": 325e6, "seconds": 18, "channels": 5, "radius_m": 0.3188, "seed": 18, "noise_lsb": 4.0,
- "rx": {"bw_hz": 2.0e6, "ring_db": -15, "ring_us": 1.0, "ring_hz": 4e5},
+{"rf_hz": 325000000.0,
+ "seconds": 18,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 18,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0, "ring_db": -15, "ring_us": 1.0, "ring_hz": 400000.0},
  "line": {"hz": 60, "sigma_mhz": 16.5, "tau_s": 20},
+ "decoder_opts": {"confirm": "5"},
  "sources": [
   {"name": "engine-held-at-120.00-Hz", "kind": "ignition", "bearing": 10, "level_db": 24, "rate_hz": 120.0, "wander_pct": 0.02, "wander_tau_s": 5, "restrike": 0.6}]}

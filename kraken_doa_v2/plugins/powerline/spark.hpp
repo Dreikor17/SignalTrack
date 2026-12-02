@@ -67,6 +67,23 @@ struct Params {
                                  // (the grid drifts a few mHz a second; an engine near 120 sparks / s leaps)
     int jump_bins = 6;           // a shift of the folded groups this big (of 64 per half-cycle, 0.78 ms): a jump
     float instep_frac = 0.2f;    // in step: its fold bin holds at least this share of the reference's peak
+    double phase_keep_s = 10;    // a lost lock keeps its phase this long (found again: the same reference)
+    // --- stages 6-7 (sources.hpp) ---
+    double confirm_s = 10;       // a source gets a number after this long (option)
+    double src_tol = 0.04;       // a group joins a source within this of the half-cycle (0.33 ms at 60 Hz) ...
+    double src_tol_max = 0.08;   // ... or 3 sd of its groups, at most this
+    float src_sim_min = 0.5f;    // ... and from about its direction (|v^H v|^2 >= this, ~35 deg at 0.41 wavelength)
+    double src_eps = 0.025;      // new sources: groups chained this close in the half-cycle (0.21 ms) ...
+    int src_min_pts = 30;        // ... at least this many in the pool ...
+    double pool_s = 3;           // ... of the last this long (groups no source took)
+    double src_min_rate = 10;    // groups / s a source needs (to be confirmed, to be back)
+    double src_persist = 0.8;    // share of its seconds with groups (to be confirmed)
+    double src_occupancy_max = 0.3;   // stage 6: 90 % of its groups within this share of the half-cycle
+    double src_single_jitter_us = 25; // stage 6, single-spark sources: a dimmer / rectifier fires within us
+                                      // (jitter: the second difference of its times a cycle apart)
+    double src_quiet_s = 5;      // no groups this long: quiet
+    double src_keep_s = 1800;    // a quiet source stays listed this long (option)
+    double src_tight_us = 20;    // flagged: its groups' sparks this close (restrikes, not gap noise?)
 };
 
 struct Spark {

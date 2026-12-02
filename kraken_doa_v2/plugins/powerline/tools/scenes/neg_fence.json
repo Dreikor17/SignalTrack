@@ -1,4 +1,10 @@
-{"rf_hz": 325e6, "seconds": 15, "channels": 5, "radius_m": 0.3188, "seed": 25, "noise_lsb": 4.0,
- "rx": {"bw_hz": 2.0e6, "ring_db": -15, "ring_us": 1.0, "ring_hz": 4e5},
+{"rf_hz": 325000000.0,
+ "seconds": 15,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 25,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0, "ring_db": -15, "ring_us": 1.0, "ring_hz": 400000.0},
+ "decoder_opts": {"confirm": "5"},
  "sources": [
   {"name": "fence", "kind": "fence", "bearing": 280, "level_db": 25, "period_s": 1.1, "jitter_ms": 20, "sparks": [3, 8], "width_ms": 0.3}]}

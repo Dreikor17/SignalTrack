@@ -1,5 +1,11 @@
-{"rf_hz": 325e6, "seconds": 15, "channels": 5, "radius_m": 0.3188, "seed": 27, "noise_lsb": 4.0,
- "rx": {"bw_hz": 2.0e6},
+{"rf_hz": 325000000.0,
+ "seconds": 15,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 27,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0},
  "line": {"hz": 60, "sigma_mhz": 16.5, "tau_s": 20},
+ "decoder_opts": {"confirm": "5"},
  "sources": [
-  {"name": "hummy-carrier", "kind": "carrier", "bearing": 95, "level_db": 25, "offset_hz": 2e5, "hum_depth": 0.5}]}
+  {"name": "hummy-carrier", "kind": "carrier", "bearing": 95, "level_db": 25, "offset_hz": 200000.0, "hum_depth": 0.5}]}

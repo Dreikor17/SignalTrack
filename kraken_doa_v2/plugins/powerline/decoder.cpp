@@ -6,16 +6,20 @@
 // the mains. Built in milestones (README.md here):
 //   M1: stages 0-3 - every antenna's floor, the calibration hold, spark
 //   candidates and their checks, groups by time and direction.
-//   M2 (this): stages 4-5 - a group must come back one mains cycle later
-//   from the same direction, and those that do must be locked to the mains
-//   (its frequency found and tracked, jumps in its phase set right).
-// Facts only: no sources, no IDs, no bearings, and never valid() - nothing
-// is confirmed yet. Every antenna (process_multi) in coherent mode with DoA
-// on, antenna 0 otherwise. POWERLINE_DUMP=<file>: every event, group, hold
-// and lock evaluation as text lines (tools/powerline_score.py reads them).
+//   M2: stages 4-5 - a group must come back one mains cycle later from the
+//   same direction, and those that do must be locked to the mains (its
+//   frequency found and tracked, jumps in its phase set right).
+//   M3 (this): stages 6-7 - sources: where their groups gather in the
+//   half-cycle, from about one direction, numbered once they have lasted and
+//   look like gap noise; a table row and a one-cycle plot each.
+// No bearings yet: no talkers, never valid(). Every antenna (process_multi)
+// in coherent mode with DoA on, antenna 0 otherwise. POWERLINE_DUMP=<file>:
+// every event, group, hold, lock evaluation and source as text lines
+// (tools/powerline_score.py reads them).
 
 #include "kraken_plugin.hpp"
 #include "lock.hpp"
+#include "sources.hpp"
 #include "spark.hpp"
 
 #include <algorithm>
@@ -48,7 +52,8 @@ public:
             if (dump_)
                 std::fprintf(dump_,
                              "# S,pos,a,b,peak_db,mean_db,ants,width,clipped,rank1,bal_db,flat,why"
-                             " | G,first,last,n,nclip,peak_db,rank1,recur,cand,instep"
+                             " | G,first,last,n,nclip,peak_db,rank1,recur,cand,instep,source"
+                             " | T,sample,key,num,state,rate,n_med,span_ms,centre,jitter_us,occupancy,level,duty,persist,structure,tight,why"
                              " | H,from,to,why (g guard, c calibration, b burst chunk),share"
                              " | L,sample,f,z,p_corr,p_a,p_b,n,pass,locked,jump_ms,edge,leap,held\n");
         }
@@ -82,6 +87,16 @@ public:
             }
         } else if (key == "single") {
             par_.single = value == "1";
+            src_.set_params(par_);
+        } else if (key == "confirm") {
+            const double v = value.empty() ? 10.0 : std::strtod(value.c_str(), nullptr);
+            par_.confirm_s = v >= 2 && v <= 600 ? v : 10.0;
+            src_.set_params(par_);
+        } else if (key == "keep") {
+            const double v = value.empty() ? 1800.0 : std::strtod(value.c_str(), nullptr);
+            par_.src_keep_s = v >= 60 ? v : 1800.0;
+            src_.set_params(par_);
+            host.table_keep(std::max(600.0, par_.src_keep_s + 60));
         }
     }
 
@@ -95,12 +110,19 @@ private:
         grp_.configure(rate_, par_);
         rec_.configure(par_);
         lock_.configure(par_);
+        src_.configure(par_);
+        epoch_seen_ = lock_.epoch();
+        for (auto& k : rows_) host.table_remove(k);
+        rows_.clear();
+        host.table_columns({"Source", "State", "Groups/s", "Sparks/group", "Span ms", "Phase ms", "Jitter us", "Level dB",
+                            "Duty", "Flags"});
+        host.table_keep(std::max(600.0, par_.src_keep_s + 60));
         prev_ = pl::Stats{};
         g1_ = g2_ = pg1_ = pg2_ = cand_ = pcand_ = instep_ = pinstep_ = 0;
         last_ = pl::LockReport{};
         next_facts_ = static_cast<uint64_t>(rate_);
         host.fact("Mode", m >= 2 ? fmt("%d antennas", m) : "antenna 0 only - bearings need coherent mode with DoA on");
-        host.fact("Version", "M2: sparks, groups and the mains lock - sources, IDs and bearings come in later versions");
+        host.fact("Version", "M3: sparks, groups, the mains lock and sources - bearings come in a later version");
         if (again) host.event(fmt("Starting afresh with %d antenna%s (held %.0f s)", m, m == 1 ? "" : "s", par_.reset_guard_s), 5);
         started_ = true;
     }
@@ -128,6 +150,7 @@ private:
             if (mk.kind == 'C') host.event("Calibration noise (the floor rose on every antenna): holding", 5);
         }
         det_.marks.clear();
+        if (det_.held()) src_.hold(static_cast<double>(det_.done()) / rate_);
         // stage 5: every lock_step_s, on the groups handed out so far
         pl::LockReport r;
         if (lock_.step(static_cast<double>(det_.done()) / rate_, det_.held(), r)) {
@@ -139,7 +162,15 @@ private:
                              r.held ? 1 : 0);
             if (r.acquired) host.event(fmt("Mains lock: %.3f Hz", r.f), 30);
             if (r.lost) host.event("Mains lock lost", 30);
-            if (r.jump) host.event(fmt("Mains phase jumped %.2f ms (samples lost?): set right", r.jump_ms), 30);
+            if (r.jump) {
+                host.event(fmt("Mains phase jumped %.2f ms (samples lost?): set right", r.jump_ms), 30);
+                src_.jumped(r.t - par_.lock_step_s - 0.1);   // the groups since were placed wrongly
+            }
+        }
+        if (lock_.epoch() != epoch_seen_) {
+            // a new phase reference: the sources are placed in it again
+            epoch_seen_ = lock_.epoch();
+            src_.unanchor();
         }
         busy_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (det_.pos() >= next_facts_) {
@@ -161,16 +192,103 @@ private:
         const int hits = rec_.add(ge, T);
         const bool cand = (g.n >= 2 || par_.single) && hits >= par_.rec_hits_min;
         bool step = false;
+        int key = 0;
         if (cand) {
             lock_.add(ge.t);
             cand_++;
             step = lock_.in_step(ge.t);
             instep_ += step;
+            // stages 6-7: while locked (a phase running on blind misplaces groups)
+            if (lock_.locked()) {
+                pl::GroupInfo gi;
+                gi.t = ge.t;
+                gi.fold = lock_.fold(ge.t);
+                gi.n = g.n;
+                gi.span_s = static_cast<double>(g.last - g.first) / rate_;
+                gi.level_db = g.peak_db;
+                gi.m = g.m;
+                gi.has_v = g.has_v;
+                gi.v = g.v;
+                for (size_t i = 0; i < g.pos.size(); i++) {
+                    gi.spark_f1.push_back(static_cast<float>(lock_.fold1(static_cast<double>(g.pos[i]) / rate_)));
+                    gi.spark_db.push_back(g.lv[i]);
+                }
+                key = src_.add(gi, lock_.locked());
+            }
         }
         if (dump_)
-            std::fprintf(dump_, "G,%llu,%llu,%d,%d,%.1f,%.3f,%d,%d,%d\n", static_cast<unsigned long long>(g.first),
+            std::fprintf(dump_, "G,%llu,%llu,%d,%d,%.1f,%.3f,%d,%d,%d,%d\n", static_cast<unsigned long long>(g.first),
                          static_cast<unsigned long long>(g.last), g.n, g.nclip, g.peak_db, g.rank1, hits, cand ? 1 : 0,
-                         step ? 1 : 0);
+                         step ? 1 : 0, key);
+    }
+
+    // once a second: the sources, their table rows and plots
+    void sources() {
+        const double now = static_cast<double>(det_.done()) / rate_;
+        std::vector<std::string> ev;
+        src_.tick(now, lock_.locked(), ev);
+        for (auto& e : ev) host.event(e, 1);
+        const auto& L = src_.list();
+        // phases against the lowest-numbered source in the table
+        const pl::Source* ref = nullptr;
+        for (auto& s : L)
+            if (s.num > 0 && s.anchored && (!ref || s.num < ref->num)) ref = &s;
+        std::vector<std::string> now_rows;
+        const double half_ms = 500.0 / par_.line_hz;
+        for (auto& s : L) {
+            if (dump_)
+                std::fprintf(dump_, "T,%llu,%d,%d,%d,%.1f,%.1f,%.3f,%.4f,%.0f,%.3f,%.1f,%.2f,%.2f,%d,%d,%s\n",
+                             static_cast<unsigned long long>(det_.done()), s.key, s.num, s.state, s.rate, s.n_med,
+                             s.span_ms, s.centre, s.jitter_us, s.occupancy, s.level, s.duty, s.persist, s.structure ? 1 : 0,
+                             s.tight ? 1 : 0, s.why.c_str());
+            if (s.num <= 0) continue;
+            const std::string key = fmt("src%d", s.num);
+            now_rows.push_back(key);
+            double ph = s.centre - (ref ? ref->centre : 0);
+            ph -= std::floor(ph);
+            std::string flags = s.tight ? "sparks us apart (restrikes?)" : "";
+            if (!s.anchored) flags += std::string(flags.empty() ? "" : "; ") + "placing it again";
+            host.table_row(key, {fmt("#%d", s.num), s.state == pl::Sources::QUIET ? "quiet" : "active", fmt("%.0f", s.rate),
+                                 fmt("%.1f", s.n_med), fmt("%.2f", s.span_ms), s.anchored && ref ? fmt("%.2f", ph * half_ms) : "-",
+                                 fmt("%.0f", s.jitter_us), fmt("%.0f", s.level), fmt("%.0f %%", 100 * s.duty), flags});
+        }
+        for (auto& k : rows_)
+            if (std::find(now_rows.begin(), now_rows.end(), k) == now_rows.end()) host.table_remove(k);
+        rows_ = now_rows;
+        host.fact("Sources", fmt("%d confirmed, %d tentative", src_.confirmed(), src_.tentative()));
+        // one plot per confirmed source (the 4 busiest): its sparks over one
+        // mains cycle in the last 2 s, as a signature analyser shows them
+        std::vector<const pl::Source*> act;
+        for (auto& s : L)
+            if (s.state == pl::Sources::CONFIRMED) act.push_back(&s);
+        std::sort(act.begin(), act.end(), [](const pl::Source* a, const pl::Source* b) { return a->rate > b->rate; });
+        constexpr int NB = 500;
+        const int nplot = std::min<int>(4, static_cast<int>(act.size()));
+        for (int k = 0; k < std::max(nplot, plots_); k++) {
+            kp::Plot p;
+            p.id = fmt("p%d", k + 1);
+            p.x_unit = "ms in the cycle";
+            p.y_unit = "dB";
+            p.x0 = 0;
+            p.dx = 1000.0 / par_.line_hz / NB;
+            p.y_min = 0;
+            p.y.assign(NB, 0.0f);
+            if (k < nplot) {
+                const pl::Source& s = *act[static_cast<size_t>(k)];
+                p.title = fmt("Source %d: its sparks over one mains cycle, the last 2 s", s.num);
+                for (auto& g : s.recent) {
+                    if (g.t < now - 2) continue;
+                    for (size_t i = 0; i < g.spark_f1.size(); i++) {
+                        const int b = std::min(NB - 1, static_cast<int>(g.spark_f1[i] * NB));
+                        p.y[static_cast<size_t>(b)] = std::max(p.y[static_cast<size_t>(b)], g.spark_db[i]);
+                    }
+                }
+            } else {
+                p.title = "(no source)";
+            }
+            host.plot(p);
+        }
+        plots_ = nplot;
     }
 
     void facts() {
@@ -199,6 +317,9 @@ private:
         host.fact("Clipping", fmt("%.3f %% of samples", clip));
         if (clip > 0.1) host.event(fmt("⚠ Clipping on %.2f %% of samples: turn the RF gain down", clip), 60);
         host.fact("Calibration holds", fmt("%llu", static_cast<unsigned long long>(s.holds)));
+        const auto t0 = std::chrono::steady_clock::now();
+        sources();
+        busy_s_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         host.fact("Load", fmt("%.1f %% of a core", 100.0 * busy_s_ / secs));
         busy_s_ = 0;
         prev_ = s;
@@ -213,6 +334,10 @@ private:
     pl::Grouper grp_;
     pl::Recurrence rec_;
     pl::MainsLock lock_;
+    pl::Sources src_;
+    int epoch_seen_ = 0;
+    std::vector<std::string> rows_;
+    int plots_ = 0;
     pl::LockReport last_;
     std::vector<pl::Spark> sparks_;
     std::vector<pl::Group> groups_;
@@ -231,8 +356,8 @@ KRAKEN_PLUGIN(PowerlineDecoder,
                .name = "Power-line noise (arcing)",
                .category = "RFI",
                .description = "Arcing on power-line hardware (gap discharge): spark groups locked to the mains. "
-                              "Lock the VFO on the band (e.g. 325 MHz). M2: detection and the mains lock - no sources or bearings yet.",
-               .version = "0.2",
+                              "Lock the VFO on the band (e.g. 325 MHz). M3: sources in a table and one-cycle plots - no bearings yet.",
+               .version = "0.3",
                .sample_rate = 2400000,
                .min_vfo_rate = 2400000,
                .author = "Dreikor17",
@@ -240,7 +365,11 @@ KRAKEN_PLUGIN(PowerlineDecoder,
                             "how far over the noise floor a spark's strongest antenna must be (ITU-R SM.1753: 13 dB)"},
                            {"line", "Mains", "60", "60=60 Hz|50=50 Hz", "the grid's frequency where you are"},
                            {"single", "Single-spark sources", "0", "0=Off|1=On",
-                            "On: a source may also be a lone spark per half-cycle - finds more, and more false ones"}},
+                            "On: a source may also be a lone spark per half-cycle - finds more, and more false ones"},
+                           {"confirm", "Confirm after (s)", "10", "range:5:60:5",
+                            "how long a source must last, looking like gap noise, before it gets a number"},
+                           {"keep", "Keep quiet sources", "1800", "600=10 min|1800=30 min|7200=2 h|86400=24 h",
+                            "how long a source that went quiet stays in the table"}},
                .manual_only = true,
                .talkers = true,
                .lock_vfo = true,

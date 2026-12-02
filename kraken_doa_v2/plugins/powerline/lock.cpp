@@ -72,8 +72,18 @@ void MainsLock::reset() {
     grace_until_ = 0;
     f_t_ = f_last_t_ = 0;
     f_ = p_.line_hz;
-    anchor_t_ = anchor_ph_ = 0;
+    anchor_t_ = anchor_ph_ = anchor1_ = 0;
     have_ref_ = false;
+    phase_valid_ = false;
+    lost_at_ = -1e9;
+}
+
+double MainsLock::fold1(double t) const { return frac(anchor1_ + f_ * (t - anchor_t_)); }
+
+// the tracked phase set back by d of a half-cycle (the full cycle by half that)
+void MainsLock::shift(double d) {
+    anchor_ph_ = frac(anchor_ph_ - d);
+    anchor1_ = frac(anchor1_ - 0.5 * d);
 }
 
 // Z^2_m of the times folded at f2 (twice the mains: both polarities' groups
@@ -113,10 +123,16 @@ bool MainsLock::step(double now, bool held, LockReport& r) {
     r.t = now;
     r.held = held;
     while (!ev_.empty() && ev_.front() < now - p_.lock_window_s) ev_.pop_front();
-    // the tracked phase moves on at the frequency it had
-    if (locked_) {
+    // the tracked phase moves on at the frequency it had (through a short
+    // loss of the lock too: the sources keep their places in the cycle)
+    if (phase_valid_) {
         anchor_ph_ = frac(anchor_ph_ + 2 * f_ * (now - anchor_t_));
+        anchor1_ = frac(anchor1_ + f_ * (now - anchor_t_));
         anchor_t_ = now;
+        if (!locked_ && now - lost_at_ > p_.phase_keep_s) {
+            phase_valid_ = false;
+            have_ref_ = false;
+        }
     }
     // a jump first: the search must not mix times from before and after one
     if (locked_ && !held) track(now, r);
@@ -185,9 +201,14 @@ bool MainsLock::step(double now, bool held, LockReport& r) {
         if (!locked_ && ++agree_ >= p_.lock_confirm) {
             locked_ = true;
             r.acquired = true;
-            anchor_t_ = now;
-            anchor_ph_ = 0;
-            have_ref_ = false;
+            if (!phase_valid_) {
+                // a new phase reference: where the sources sit in it starts afresh
+                anchor_t_ = now;
+                anchor_ph_ = anchor1_ = 0;
+                have_ref_ = false;
+                phase_valid_ = true;
+                epoch_++;
+            }
         }
         if (locked_) {
             f_ = r.f;
@@ -197,8 +218,8 @@ bool MainsLock::step(double now, bool held, LockReport& r) {
         agree_ = std::isfinite(f_last_) ? 1 : 0;
         const bool excused = !enough && now < grace_until_;   // refilling after a hold or a jump
         if (locked_ && !excused && ++bad_ >= p_.lock_lose) {
-            locked_ = false;
-            have_ref_ = false;
+            locked_ = false;   // the phase and its reference are kept phase_keep_s
+            lost_at_ = now;
             r.lost = true;
             agree_ = 0;
         }
@@ -248,13 +269,13 @@ void MainsLock::track(double now, LockReport& r) {
     }
     if (!(e1 > 0 && e2 > 0) || bc / std::sqrt(e1 * e2) < 0.5) return;
     if (std::abs(bs) >= p_.jump_bins) {
-        anchor_ph_ = frac(anchor_ph_ - static_cast<double>(bs) / HB);
+        shift(static_cast<double>(bs) / HB);
         r.jump = true;
         r.jump_ms = static_cast<double>(bs) / HB / (2 * f_) * 1e3;
         while (!ev_.empty() && ev_.front() < now - p_.lock_step_s) ev_.pop_front();
         grace_until_ = now + p_.lock_min_span_s + p_.lock_step_s;
     } else if (bs != 0) {
-        anchor_ph_ = frac(anchor_ph_ - 0.5 * static_cast<double>(bs) / HB);
+        shift(0.5 * static_cast<double>(bs) / HB);
     }
     for (int i = 0; i < HB; i++)
         ref_[static_cast<size_t>(i)] = 0.8f * ref_[static_cast<size_t>(i)] + 0.2f * sm[static_cast<size_t>((i + bs + HB) % HB)];
