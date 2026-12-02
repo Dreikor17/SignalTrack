@@ -84,6 +84,12 @@ struct Params {
     double src_quiet_s = 5;      // no groups this long: quiet
     double src_keep_s = 1800;    // a quiet source stays listed this long (option)
     double src_tight_us = 20;    // flagged: its groups' sparks this close (restrikes, not gap noise?)
+    // --- stage 9 (sources.hpp) ---
+    double mixed_min = 0.08;     // lambda2 / lambda1 of a source's groups' directions over 3 s: mixed (3 s in a row)
+    double split_min_share = 0.25;   // a split: each part at least this share of its groups ...
+    double split_sep_max = 0.85;     // ... the two directions' |c0^H c1|^2 below this ...
+    double split_together = 0.5;     // ... and both there in this share of its half-second bins (at once)
+    double cycle_cv_max = 0.35;  // cycling: 3+ quiet stretches whose on and off times vary less than this (sd / mean)
 };
 
 struct Spark {

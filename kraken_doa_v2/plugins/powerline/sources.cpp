@@ -89,7 +89,7 @@ void Sources::reset() {
     pool_.clear();
     hold_until_ = -1e9;
     held_secs_.clear();
-    next_key_ = next_num_ = 1;
+    next_key_ = 1;   // numbers and the signature library carry over (a retune)
 }
 
 void Sources::unanchor() {
@@ -138,6 +138,7 @@ int Sources::add(const GroupInfo& g, bool may_pool) {
             if (d > tol) continue;
             if (dir && similarity(g.v.data(), s.v.data(), g.m) < p_.src_sim_min) continue;
             score = d / tol;
+            if (dir) score += 1.0 - similarity(g.v.data(), s.v.data(), g.m);   // the closer direction first (a split pair)
         } else {
             // placed again by where it comes from alone (a new phase reference)
             if (!dir) continue;
@@ -394,6 +395,7 @@ void Sources::tick(double now, bool locked, std::vector<std::string>& events) {
                     events.push_back(fmt("Source %d confirmed: %.0f groups / s, %.0f sparks a group, %.2f ms wide, jitter %.0f us%s",
                                          s.num, s.rate, s.n_med, s.span_ms, s.jitter_us,
                                          s.tight ? " - its sparks are us apart (restrikes? not like gap noise)" : ""));
+                    match(s, events);
                 } else if (!frozen && (now - s.last > 3 || now - s.created > 3 * p_.confirm_s + (now - s.last))) {
                     drop = true;   // never lasted / never looked like gap noise
                 }
@@ -402,6 +404,7 @@ void Sources::tick(double now, bool locked, std::vector<std::string>& events) {
                 if (!frozen && now - s.last > p_.src_quiet_s) {
                     s.state = QUIET;
                     s.quiet_at = now;
+                    s.offs.push_back({s.last, -1});   // its end: set when it is back
                     events.push_back(fmt("Source %d quiet", s.num));
                 }
                 break;
@@ -409,6 +412,16 @@ void Sources::tick(double now, bool locked, std::vector<std::string>& events) {
                 if (now - s.last < 1 && s.rate >= p_.src_min_rate) {
                     s.state = CONFIRMED;
                     events.push_back(fmt("Source %d back (after %.0f s)", s.num, now - s.quiet_at));
+                    if (!s.offs.empty() && s.offs.back().second < 0) {
+                        double first = s.last;
+                        for (auto& g : s.recent)
+                            if (g.t > s.offs.back().first + 1) {
+                                first = g.t;
+                                break;
+                            }
+                        s.offs.back().second = first;
+                        if (s.offs.size() > 20) s.offs.erase(s.offs.begin());
+                    }
                 } else if (now - s.last > p_.src_keep_s) {
                     drop = true;
                 }
@@ -436,7 +449,278 @@ void Sources::tick(double now, bool locked, std::vector<std::string>& events) {
         }
     }
     src_.erase(std::remove_if(src_.begin(), src_.end(), [](const Source& s) { return s.state < 0; }), src_.end());
+    // stage 9 on the numbered ones (a split adds a source: by index)
+    const size_t n0 = src_.size();
+    for (size_t i = 0; i < n0; i++) {
+        if (src_[i].num <= 0) continue;
+        stage9(src_[i], now, events);
+        if (src_[i].mixed_flag && src_[i].state == CONFIRMED) split(i, now, events);
+    }
     if (locked) create(now);
+}
+
+// --- stage 9 -------------------------------------------------------------------
+
+namespace {
+
+// the largest eigenvalue and its unit eigenvector of a Hermitian m x m
+double top_eig(const std::vector<std::complex<double>>& C, int m, std::vector<std::complex<double>>& u) {
+    int jmax = 0;
+    for (int i = 0; i < m; i++)
+        if (C[static_cast<size_t>(i * m + i)].real() > C[static_cast<size_t>(jmax * m + jmax)].real()) jmax = i;
+    u.assign(static_cast<size_t>(m), 0);
+    double nn = 0;
+    for (int i = 0; i < m; i++) {
+        u[static_cast<size_t>(i)] = C[static_cast<size_t>(i * m + jmax)];
+        nn += std::norm(u[static_cast<size_t>(i)]);
+    }
+    if (!(nn > 0)) return 0;
+    double lam = 0;
+    for (int it = 0; it < 60; it++) {
+        nn = std::sqrt(nn);
+        for (auto& x : u) x /= nn;
+        std::vector<std::complex<double>> w(static_cast<size_t>(m), 0);
+        for (int i = 0; i < m; i++)
+            for (int j = 0; j < m; j++) w[static_cast<size_t>(i)] += C[static_cast<size_t>(i * m + j)] * u[static_cast<size_t>(j)];
+        nn = 0;
+        for (auto& x : w) nn += std::norm(x);
+        lam = std::sqrt(nn);
+        u = w;
+        if (!(nn > 0)) return 0;
+    }
+    nn = std::sqrt(nn);
+    for (auto& x : u) x /= nn;
+    return lam;
+}
+
+// the two largest eigenvalues (deflation)
+void two_eig(std::vector<std::complex<double>> C, int m, double& l1, double& l2, std::vector<std::complex<double>>& u1,
+             std::vector<std::complex<double>>& u2) {
+    l1 = top_eig(C, m, u1);
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < m; j++) C[static_cast<size_t>(i * m + j)] -= l1 * u1[static_cast<size_t>(i)] * std::conj(u1[static_cast<size_t>(j)]);
+    l2 = top_eig(C, m, u2);
+}
+
+void outer_add(std::vector<std::complex<double>>& C, const std::array<cf, MAXM>& v, int m) {
+    for (int i = 0; i < m; i++)
+        for (int j = 0; j < m; j++)
+            C[static_cast<size_t>(i * m + j)] += std::complex<double>(v[static_cast<size_t>(i)]) * std::conj(std::complex<double>(v[static_cast<size_t>(j)]));
+}
+
+double sim_d(const std::array<cf, MAXM>& v, const std::vector<std::complex<double>>& u, int m) {
+    std::complex<double> s = 0;
+    for (int i = 0; i < m; i++) s += std::conj(std::complex<double>(v[static_cast<size_t>(i)])) * u[static_cast<size_t>(i)];
+    return std::norm(s);
+}
+
+double cv(const std::vector<double>& x) {
+    if (x.size() < 2) return 1e9;
+    double m = 0, v = 0;
+    for (double a : x) m += a;
+    m /= static_cast<double>(x.size());
+    for (double a : x) v += (a - m) * (a - m);
+    v /= static_cast<double>(x.size() - 1);
+    return m > 0 ? std::sqrt(v) / m : 1e9;
+}
+
+}  // namespace
+
+void Sources::stage9(Source& s, double now, std::vector<std::string>& events) {
+    // which halves of the cycle: the groups' places in the whole cycle fall
+    // near c or c + 1/2 (c from their doubled angles)
+    {
+        std::vector<double> f2;
+        for (auto& g : s.recent)
+            if (g.t >= now - 5) f2.push_back(frac(2 * g.fold1));
+        if (f2.size() >= 20) {
+            const double c = cmean(f2) / 2;
+            int a = 0, b = 0;
+            for (auto& g : s.recent)
+                if (g.t >= now - 5) (frac(g.fold1 - c + 0.25) < 0.5 ? a : b)++;
+            s.halves = static_cast<double>(std::abs(a - b)) / std::max(1, a + b);
+        }
+    }
+    // mixed: how its groups' directions spread over the last 3 s
+    {
+        const int m = s.m;
+        std::vector<std::complex<double>> C(static_cast<size_t>(m * m), 0);
+        int n = 0;
+        for (auto& g : s.recent)
+            if (g.t >= now - 3 && g.has_v && g.m == m) {
+                outer_add(C, g.v, m);
+                n++;
+            }
+        if (s.has_v && m >= 2 && n >= 30) {
+            double l1, l2;
+            std::vector<std::complex<double>> u1, u2;
+            two_eig(C, m, l1, l2, u1, u2);
+            s.mixed = l1 > 0 ? l2 / l1 : 0;
+            s.mixed_ticks = s.mixed >= p_.mixed_min ? s.mixed_ticks + 1 : 0;
+            const bool was = s.mixed_flag;
+            s.mixed_flag = s.mixed_ticks >= 3;
+            if (s.mixed_flag && !was)
+                events.push_back(fmt("Source %d looks mixed: its sparks come from more than one direction (two places, a "
+                                     "reflection, or its bearing moved) - its bearing is not one place's", s.num));
+        }
+    }
+    // cycling: three or more quiet stretches, the on and off times regular
+    {
+        std::vector<double> on, off;
+        for (size_t k = 0; k < s.offs.size(); k++) {
+            if (s.offs[k].second < 0) continue;
+            off.push_back(s.offs[k].second - s.offs[k].first);
+            if (k + 1 < s.offs.size()) on.push_back(s.offs[k + 1].first - s.offs[k].second);
+        }
+        const bool regular = off.size() >= 3 && on.size() >= 2 && cv(off) < p_.cycle_cv_max && cv(on) < p_.cycle_cv_max;
+        if (regular) {
+            double a = 0, b = 0;
+            for (double x : on) a += x;
+            for (double x : off) b += x;
+            const std::string c = fmt("on ~%.0f s, off ~%.0f s", a / static_cast<double>(on.size()), b / static_cast<double>(off.size()));
+            if (s.cycling.empty())
+                events.push_back(fmt("Source %d cycles on and off (%s): a thermostat, a doorbell transformer or a timer is more "
+                                     "likely than line hardware", s.num, c.c_str()));
+            s.cycling = c;
+        }
+    }
+}
+
+// a mixed source's groups in two by direction (spherical 2-means from the two
+// main eigenvectors): split only if both parts are big, far enough apart and
+// there AT ONCE - a single source whose bearing swung (driving) shows one
+// direction and then the other
+bool Sources::split(size_t i, double now, std::vector<std::string>& events) {
+    Source& s = src_[i];
+    const int m = s.m;
+    std::vector<size_t> idx;
+    std::vector<std::complex<double>> C(static_cast<size_t>(m * m), 0);
+    for (size_t k = 0; k < s.recent.size(); k++)
+        if (s.recent[k].t >= now - 5 && s.recent[k].has_v && s.recent[k].m == m) {
+            idx.push_back(k);
+            outer_add(C, s.recent[k].v, m);
+        }
+    if (idx.size() < 60) return false;
+    double l1, l2;
+    std::vector<std::complex<double>> c0, c1;
+    two_eig(C, m, l1, l2, c0, c1);
+    // start from the mean direction plus / minus the spread: for two
+    // directions of about equal weight u1 ~ a + b and u2 ~ a - b
+    {
+        const double w1 = std::sqrt(std::max(l1, 0.0)), w2 = std::sqrt(std::max(l2, 0.0));
+        std::vector<std::complex<double>> a0(static_cast<size_t>(m)), a1(static_cast<size_t>(m));
+        double n0 = 0, n1 = 0;
+        for (int k = 0; k < m; k++) {
+            a0[static_cast<size_t>(k)] = w1 * c0[static_cast<size_t>(k)] + w2 * c1[static_cast<size_t>(k)];
+            a1[static_cast<size_t>(k)] = w1 * c0[static_cast<size_t>(k)] - w2 * c1[static_cast<size_t>(k)];
+            n0 += std::norm(a0[static_cast<size_t>(k)]);
+            n1 += std::norm(a1[static_cast<size_t>(k)]);
+        }
+        if (n0 > 0 && n1 > 0) {
+            for (int k = 0; k < m; k++) {
+                a0[static_cast<size_t>(k)] /= std::sqrt(n0);
+                a1[static_cast<size_t>(k)] /= std::sqrt(n1);
+            }
+            c0 = a0;
+            c1 = a1;
+        }
+    }
+    std::vector<int> part(idx.size(), 0);
+    for (int it = 0; it < 8; it++) {
+        std::vector<std::complex<double>> A(static_cast<size_t>(m * m), 0), B(static_cast<size_t>(m * m), 0);
+        for (size_t k = 0; k < idx.size(); k++) {
+            const auto& v = s.recent[idx[k]].v;
+            part[k] = sim_d(v, c1, m) > sim_d(v, c0, m) ? 1 : 0;
+            outer_add(part[k] ? B : A, v, m);
+        }
+        top_eig(A, m, c0);
+        top_eig(B, m, c1);
+    }
+    const size_t nb = static_cast<size_t>(std::count(part.begin(), part.end(), 1));
+    const size_t na = idx.size() - nb;
+    if (std::min(na, nb) < p_.split_min_share * static_cast<double>(idx.size())) return false;
+    std::complex<double> dot = 0;
+    for (int k = 0; k < m; k++) dot += std::conj(c0[static_cast<size_t>(k)]) * c1[static_cast<size_t>(k)];
+    if (std::norm(dot) >= p_.split_sep_max) return false;
+    // at once: of the half-second bins with groups, the share with both parts
+    std::vector<int> ba(10, 0), bb(10, 0);
+    for (size_t k = 0; k < idx.size(); k++) {
+        const int bin = std::clamp(static_cast<int>((now - s.recent[idx[k]].t) / 0.5), 0, 9);
+        (part[k] ? bb : ba)[static_cast<size_t>(bin)]++;
+    }
+    int any = 0, both = 0;
+    for (int b = 0; b < 10; b++) {
+        any += ba[static_cast<size_t>(b)] || bb[static_cast<size_t>(b)];
+        both += ba[static_cast<size_t>(b)] && bb[static_cast<size_t>(b)];
+    }
+    if (any == 0 || static_cast<double>(both) / any < p_.split_together) return false;
+    // the new source: the part further from the source's own direction
+    Source t = s;
+    t.key = next_key_++;
+    t.num = next_num_++;
+    t.recent.clear();
+    t.secs.clear();
+    t.offs.clear();
+    t.cycling.clear();
+    t.like.clear();
+    Source keep = s;
+    keep.recent.clear();
+    keep.secs.clear();
+    std::deque<GroupInfo> all = s.recent;
+    std::vector<bool> to_t(all.size(), false);
+    const int newpart = sim_d(s.v, c1, m) > sim_d(s.v, c0, m) ? 0 : 1;
+    for (size_t k = 0; k < idx.size(); k++) to_t[idx[k]] = part[k] == newpart;
+    for (size_t k = 0; k < all.size(); k++) {
+        Source& dst = to_t[k] ? t : keep;
+        dst.recent.push_back(all[k]);
+        count_second(dst, all[k].t);
+    }
+    auto setv = [&](Source& x, const std::vector<std::complex<double>>& c) {
+        for (int k = 0; k < m; k++)
+            x.v[static_cast<size_t>(k)] = cf(static_cast<float>(c[static_cast<size_t>(k)].real()), static_cast<float>(c[static_cast<size_t>(k)].imag()));
+        x.mixed = 0;
+        x.mixed_ticks = 0;
+        x.mixed_flag = false;
+    };
+    setv(t, newpart ? c1 : c0);
+    setv(keep, newpart ? c0 : c1);
+    t.confirmed_at = now;
+    src_[i] = keep;
+    src_.push_back(t);
+    split_nums.push_back(keep.num);
+    events.push_back(fmt("Source %d split: its sparks came from two directions at once - the other one is now Source %d "
+                         "(another place, or a reflection of it)", s.num, t.num));
+    return true;
+}
+
+void Sources::remember(double rf_hz) {
+    if (!(rf_hz > 0)) return;
+    for (auto& s : src_)
+        if (s.num > 0) lib_.push_back({s.num, rf_hz, s.n_med, s.span_ms, s.halves > 0.8});
+    while (lib_.size() > 50) lib_.erase(lib_.begin());
+}
+
+// a newly numbered source against the signatures heard at other frequencies:
+// sparks a group (+-1), span (x 0.6 .. 1.67), one polarity or both - a hint
+// only when exactly one fits
+void Sources::match(Source& s, std::vector<std::string>& events) {
+    if (!(rf_ > 0)) return;
+    const Signature* hit = nullptr;
+    int n = 0;
+    for (auto& L : lib_) {
+        if (std::fabs(L.rf_hz - rf_) < 1e5) continue;
+        if (std::fabs(L.n_med - s.n_med) > 1) continue;
+        const double r = L.span_ms > 0 ? s.span_ms / L.span_ms : 0;
+        if (r < 0.6 || r > 1.67) continue;
+        if (L.one_polarity != (s.halves > 0.8)) continue;
+        hit = &L;
+        n++;
+    }
+    if (n == 1) {
+        s.like = fmt("#%d at %.3f MHz", hit->num, hit->rf_hz / 1e6);
+        events.push_back(fmt("Source %d has the signature of Source %d heard at %.3f MHz (%.0f sparks a group, %.2f ms) - "
+                             "perhaps the same hardware: compare their bearings", s.num, hit->num, hit->rf_hz / 1e6, s.n_med, s.span_ms));
+    }
 }
 
 }  // namespace pl

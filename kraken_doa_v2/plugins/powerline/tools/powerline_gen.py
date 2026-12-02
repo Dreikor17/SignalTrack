@@ -60,6 +60,7 @@ Source kinds:
                               level, probability of a missing group; null =
                               that polarity never fires (60 groups/s)
     "on": [[t0, t1], ...]     optional: only then (default: always)
+    "bearing_dps": 0          its bearing turns this fast (driving past it)
   dimmer       a triac turning on: ONE impulse per half-cycle
     "phase_deg", "angle_deg": 90 (firing angle from the zero crossing),
     "jitter_us": 5, "ring": {"us": 2, "hz": 3e5, "rel_db": -6} (optional)
@@ -246,6 +247,7 @@ def main():
         if kind == 'gap':
             sparks, groups = [], []
             sd = float(src.get('level_sd_db', 3))
+            dps = float(src.get('bearing_dps', 0))   # a bearing that turns (driving past)
             jit = float(src.get('jitter_us', 40)) * 1e-6
             mg = float(src.get('min_gap_us', 8)) * 1e-6
             for pol, target in (('pos', np.pi / 2), ('neg', 3 * np.pi / 2)):
@@ -270,7 +272,7 @@ def main():
                         continue
                     lv = lvl + rel + rng.normal(0, sd, n)
                     for t, l in zip(ts, lv):
-                        add_imp(t, amp(l) * np.exp(1j * rng.uniform(0, 2 * np.pi)), b0, 0)
+                        add_imp(t, amp(l) * np.exp(1j * rng.uniform(0, 2 * np.pi)), b0 + dps * t, 0)
                         sparks.append((t, float(l), pol))
                     groups.append((ts[0], ts[-1], n, pol))
             tr['_sparks'] = sparks

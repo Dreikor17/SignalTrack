@@ -78,7 +78,8 @@ def main():
                        int(f[10]) if len(f) > 10 else 0))
         elif f[0] == 'T':
             T.append(dict(k=int(f[1]), key=int(f[2]), num=int(f[3]), state=int(f[4]), rate=float(f[5]),
-                          n=float(f[6]), sd=float(f[9]), why=','.join(f[16:])))
+                          n=float(f[6]), sd=float(f[9]), halves=float(f[16]), mixed=float(f[17]),
+                          mflag=int(f[18]), cyc=int(f[19]), why=','.join(f[20:])))
         elif f[0] == 'H':
             holds.append((int(f[1]), int(f[2]), f[3]))
         elif f[0] == 'L':
@@ -308,8 +309,19 @@ def main():
                     brg = ', bearing %.1f deg (true %.0f: %+.1f)' % (b, truth_b, err)
                 else:
                     brg = ', bearing %.1f deg' % b
-            print('  #%d (key %d): numbered at %.1f s, %d groups, %.1f %% from %s%s' % (
-                num, key, true_t(k0), n, 100 * purity, lab, brg))
+            # stage 9: halves at the end, the most mixed it looked, flags ever raised
+            tk = [t for t in T if t['key'] == key and t['num'] > 0]
+            s9 = ''
+            if tk:
+                d['halves'] = tk[-1].get('halves', 0)
+                d['mixed_max'] = max(t.get('mixed', 0) for t in tk)
+                d['mixed_flag'] = any(t.get('mflag', 0) for t in tk)
+                d['cycling'] = any(t.get('cyc', 0) for t in tk)
+                s9 = '; halves %.2f (%s), mixed max %.3f%s%s' % (
+                    d['halves'], 'one' if d['halves'] > 0.8 else 'both', d['mixed_max'],
+                    ', MIXED' if d['mixed_flag'] else '', ', CYCLING' if d['cycling'] else '')
+            print('  #%d (key %d): numbered at %.1f s, %d groups, %.1f %% from %s%s%s' % (
+                num, key, true_t(k0), n, 100 * purity, lab, brg, s9))
             out['source_detail'].append(d)
         # every true source: its recurring groups after it was numbered - how many under its number
         for si, name in gap_names:

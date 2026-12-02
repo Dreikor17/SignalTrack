@@ -12,9 +12,10 @@
 //   M3: stages 6-7 - sources: where their groups gather in the
 //   half-cycle, from about one direction, numbered once they have lasted and
 //   look like gap noise; a table row and a one-cycle plot each.
-//   M4 (this): stage 8 - every numbered source a talker: each of its groups
+//   M4: stage 8 - every numbered source a talker: each of its groups
 //   a packet carrying its own covariance (its unclipped spark samples of every
 //   antenna), and valid() for the Digital squelch. Every antenna (process_multi)
+//   M5 (this): stage 9 (sources.cpp) + the Focus option. Every antenna
 // in coherent mode with DoA on, antenna 0 otherwise. POWERLINE_DUMP=<file>:
 // every event, group, hold, lock evaluation and source as text lines
 // (tools/powerline_score.py reads them).
@@ -55,7 +56,7 @@ public:
                 std::fprintf(dump_,
                              "# S,pos,a,b,peak_db,mean_db,ants,width,clipped,rank1,bal_db,flat,why"
                              " | G,first,last,n,nclip,peak_db,rank1,recur,cand,instep,source"
-                             " | T,sample,key,num,state,rate,n_med,span_ms,centre,jitter_us,occupancy,level,duty,persist,structure,tight,why"
+                             " | T,sample,key,num,state,rate,n_med,span_ms,centre,jitter_us,occupancy,level,duty,persist,structure,tight,halves,mixed,mixed_flag,cycling,why"
                              " | H,from,to,why (g guard, c calibration, b burst chunk),share"
                              " | L,sample,f,z,p_corr,p_a,p_b,n,pass,locked,jump_ms,edge,leap,held\n");
         }
@@ -70,8 +71,13 @@ public:
     }
     void process_multi(const kp::cf* const* x, int m, size_t n) override { run(x, m, n); }
 
-    // a retune (heimdall recalibrates) or a restart: everything afresh, held a while
-    void reset() override { m_ = 0; }
+    // a retune (heimdall recalibrates) or a restart: everything afresh, held a
+    // while - the numbered sources' signatures kept, to spot them at the new
+    // frequency
+    void reset() override {
+        src_.remember(last_rf_);
+        m_ = 0;
+    }
 
     void option(const std::string& key, const std::string& value) override {
         if (key == "sens") {
@@ -94,6 +100,8 @@ public:
             const double v = value.empty() ? 10.0 : std::strtod(value.c_str(), nullptr);
             par_.confirm_s = v >= 2 && v <= 600 ? v : 10.0;
             src_.set_params(par_);
+        } else if (key == "focus") {
+            focus_ = value.empty() ? 0 : std::atoi(value.c_str());
         } else if (key == "keep") {
             const double v = value.empty() ? 1800.0 : std::strtod(value.c_str(), nullptr);
             par_.src_keep_s = v >= 60 ? v : 1800.0;
@@ -117,7 +125,8 @@ private:
         for (auto& k : rows_) host.table_remove(k);
         rows_.clear();
         host.table_columns({"Source", "State", "Groups/s", "Sparks/group", "Span ms", "Phase ms", "Jitter us", "Level dB",
-                            "Duty", "Flags"});
+                            "Duty", "Halves", "Flags"});
+        choices_.clear();
         host.table_keep(std::max(600.0, par_.src_keep_s + 60));
         prev_ = pl::Stats{};
         g1_ = g2_ = pg1_ = pg2_ = cand_ = pcand_ = instep_ = pinstep_ = 0;
@@ -125,7 +134,7 @@ private:
         last_ = pl::LockReport{};
         next_facts_ = static_cast<uint64_t>(rate_);
         host.fact("Mode", m >= 2 ? fmt("%d antennas", m) : "antenna 0 only - bearings need coherent mode with DoA on");
-        host.fact("Version", "M4: sources with their own bearings (the DF panel); the consistency checks come in a later version");
+        host.fact("Version", "M5: sources with their own bearings, the consistency checks (mixed, cycling, halves, signatures), Focus - the field work (M6) is next");
         if (again) host.event(fmt("Starting afresh with %d antenna%s (held %.0f s)", m, m == 1 ? "" : "s", par_.reset_guard_s), 5);
         started_ = true;
     }
@@ -206,6 +215,7 @@ private:
                 pl::GroupInfo gi;
                 gi.t = ge.t;
                 gi.fold = lock_.fold(ge.t);
+                gi.fold1 = lock_.fold1(ge.t);
                 gi.n = g.n;
                 gi.span_s = static_cast<double>(g.last - g.first) / rate_;
                 gi.level_db = g.peak_db;
@@ -221,7 +231,10 @@ private:
                 // carrying its OWN covariance - its unclipped spark samples of
                 // every antenna, nothing between them
                 const pl::Source* s = key > 0 ? src_.find(key) : nullptr;
-                if (s && s->state == pl::Sources::CONFIRMED && s->anchored && g.has_v && g.m >= 2) report(*s, g);
+                // Focus: only that source's (the VFO's own bearing and the heat map follow it alone)
+                if (s && s->state == pl::Sources::CONFIRMED && s->anchored && g.has_v && g.m >= 2 &&
+                    (focus_ == 0 || focus_ == s->num))
+                    report(*s, g);
             }
         }
         if (dump_)
@@ -233,9 +246,16 @@ private:
     // once a second: the sources, their table rows and plots
     void sources() {
         const double now = static_cast<double>(det_.done()) / rate_;
+        if (const double rf = host.rf_hz(); std::isfinite(rf) && rf > 0) {
+            last_rf_ = rf;
+            src_.set_rf(rf);
+        }
         std::vector<std::string> ev;
         src_.tick(now, lock_.locked(), ev);
         for (auto& e : ev) host.event(e, 1);
+        // a split source's bearing so far mixed two places: it starts again
+        for (int n : src_.split_nums) host.talker_forget(fmt("src%d", n));
+        src_.split_nums.clear();
         const auto& L = src_.list();
         // phases against the lowest-numbered source in the table
         const pl::Source* ref = nullptr;
@@ -245,20 +265,26 @@ private:
         const double half_ms = 500.0 / par_.line_hz;
         for (auto& s : L) {
             if (dump_)
-                std::fprintf(dump_, "T,%llu,%d,%d,%d,%.1f,%.1f,%.3f,%.4f,%.0f,%.3f,%.1f,%.2f,%.2f,%d,%d,%s\n",
+                std::fprintf(dump_, "T,%llu,%d,%d,%d,%.1f,%.1f,%.3f,%.4f,%.0f,%.3f,%.1f,%.2f,%.2f,%d,%d,%.2f,%.3f,%d,%d,%s\n",
                              static_cast<unsigned long long>(det_.done()), s.key, s.num, s.state, s.rate, s.n_med,
                              s.span_ms, s.centre, s.jitter_us, s.occupancy, s.level, s.duty, s.persist, s.structure ? 1 : 0,
-                             s.tight ? 1 : 0, s.why.c_str());
+                             s.tight ? 1 : 0, s.halves, s.mixed, s.mixed_flag ? 1 : 0, s.cycling.empty() ? 0 : 1, s.why.c_str());
             if (s.num <= 0) continue;
             const std::string key = fmt("src%d", s.num);
             now_rows.push_back(key);
             double ph = s.centre - (ref ? ref->centre : 0);
             ph -= std::floor(ph);
             std::string flags = s.tight ? "sparks us apart (restrikes?)" : "";
-            if (!s.anchored) flags += std::string(flags.empty() ? "" : "; ") + "placing it again";
+            auto add = [&](const std::string& f) { flags += (flags.empty() ? "" : "; ") + f; };
+            if (!s.anchored) add("placing it again");
+            if (s.mixed_flag) add("MIXED: more than one direction");
+            if (!s.cycling.empty()) add("cycles " + s.cycling + " (thermostat / doorbell / timer?)");
+            if (!s.like.empty()) add("signature of " + s.like);
+            if (focus_ == s.num) add("in focus");
             host.table_row(key, {fmt("#%d", s.num), s.state == pl::Sources::QUIET ? "quiet" : "active", fmt("%.0f", s.rate),
                                  fmt("%.1f", s.n_med), fmt("%.2f", s.span_ms), s.anchored && ref ? fmt("%.2f", ph * half_ms) : "-",
-                                 fmt("%.0f", s.jitter_us), fmt("%.0f", s.level), fmt("%.0f %%", 100 * s.duty), flags});
+                                 fmt("%.0f", s.jitter_us), fmt("%.0f", s.level), fmt("%.0f %%", 100 * s.duty),
+                                 s.halves > 0.8 ? "one" : s.halves < 0.5 ? "both" : "both, uneven", flags});
         }
         for (auto& k : rows_)
             if (std::find(now_rows.begin(), now_rows.end(), k) == now_rows.end()) {
@@ -266,8 +292,17 @@ private:
                 host.talker_forget(k);   // forgotten: out of the DF panel too
             }
         rows_ = now_rows;
-        host.fact("Sources", fmt("%d confirmed, %d tentative; to the DoA: %.0f groups / s", src_.confirmed(), src_.tentative(),
-                                 static_cast<double>(packets_ - ppackets_)));
+        host.fact("Sources", fmt("%d confirmed, %d tentative; to the DoA: %.0f groups / s%s", src_.confirmed(), src_.tentative(),
+                                 static_cast<double>(packets_ - ppackets_),
+                                 focus_ ? fmt(" (Focus: Source %d only)", focus_).c_str() : ""));
+        // the Focus list: the numbered sources (sent when it changes)
+        std::vector<std::pair<std::string, std::string>> ch = {{"0", "All sources"}};
+        for (auto& s : L)
+            if (s.num > 0) ch.push_back({std::to_string(s.num), fmt("Source %d", s.num)});
+        if (ch != choices_) {
+            host.option_choices("focus", ch);
+            choices_ = ch;
+        }
         ppackets_ = packets_;
         // one plot per confirmed source (the 4 busiest): its sparks over one
         // mains cycle in the last 2 s, as a signature analyser shows them
@@ -368,6 +403,9 @@ private:
     FILE* dump_ = nullptr;
     double busy_s_ = 0;
     double base_t_ = 0;          // host.time() of sample 0
+    double last_rf_ = NAN;       // the RF at the last tick (a retune's reset() keeps the signatures at it)
+    int focus_ = 0;              // 0 = all sources report, N = Source N only
+    std::vector<std::pair<std::string, std::string>> choices_;
     uint64_t packets_ = 0, ppackets_ = 0;
 
     void report(const pl::Source& s, const pl::Group& g) {
@@ -395,8 +433,8 @@ KRAKEN_PLUGIN(PowerlineDecoder,
                .name = "Power-line noise (arcing)",
                .category = "RFI",
                .description = "Arcing on power-line hardware (gap discharge): spark groups locked to the mains. "
-                              "Lock the VFO on the band (e.g. 325 MHz). M4: every source its own bearing in the DF panel; Digital squelch: only its sparks.",
-               .version = "0.4",
+                              "Lock the VFO on the band (e.g. 325 MHz). M5: every source its own bearing in the DF panel, mixed / cycling flags, Focus.",
+               .version = "0.5",
                .sample_rate = 2400000,
                .min_vfo_rate = 2400000,
                .author = "Dreikor17",
@@ -408,7 +446,10 @@ KRAKEN_PLUGIN(PowerlineDecoder,
                            {"confirm", "Confirm after (s)", "10", "range:5:60:5",
                             "how long a source must last, looking like gap noise, before it gets a number"},
                            {"keep", "Keep quiet sources", "1800", "600=10 min|1800=30 min|7200=2 h|86400=24 h",
-                            "how long a source that went quiet stays in the table"}},
+                            "how long a source that went quiet stays in the table"},
+                           {"focus", "Focus", "0", "0=All sources",
+                            "one source only to the DoA: the VFO's own bearing (Digital squelch) and the heat map follow it "
+                            "alone; the others' bearings in the DF panel pause"}},
                .manual_only = true,
                .talkers = true,
                .lock_vfo = true,
