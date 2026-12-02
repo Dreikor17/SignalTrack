@@ -46,6 +46,27 @@ struct Params {
     float group_sim_min = 0.7f;  // a spark joins a group only from the same direction: |u^H v|^2 of its and
                                  // the group's principal vectors (geometry-free; every antenna only)
     int group_open_max = 4;      // groups being gathered at once (sources whose groups overlap in time)
+    // --- stages 4-5 (lock.hpp) ---
+    double line_hz = 60;         // the mains (option: 60 / 50)
+    bool single = false;         // single-spark groups may be confirmed too (option; more found, more false)
+    double rec_tol_s = 0.4e-3;   // stage 4: a predecessor one cycle back within this ...
+    int rec_cycles = 8;          // ... in at least rec_hits_min of the last rec_cycles cycles
+    int rec_hits_min = 5;
+    double lock_window_s = 3;    // stage 5: the recurring groups of the last this long ...
+    double lock_min_span_s = 1;  // ... spanning at least this, at least lock_min_events of them
+    int lock_min_events = 20;
+    double lock_step_s = 0.5;    // evaluated this often
+    double lock_search_hz = 0.1; // line_hz +- this (the grid's range) ...
+    double lock_df_hz = 0.0025;  // ... in steps of this (81 frequencies tried: the trials correction)
+    int lock_harm = 4;           // Z^2_m with m harmonics of twice the mains
+    double lock_p = 1e-6;        // locked: p x frequencies tried below this ...
+    double lock_half_p = 1e-3;   // ... and each half of the window on its own below this
+    int lock_lose = 2;           // lost after this many failed evaluations in a row
+    int lock_confirm = 3;        // locked after this many passes in a row whose frequencies agree ...
+    double lock_df_max_hz = 0.015; // ... within this of the one before; locked, a pass that moves further fails
+                                 // (the grid drifts a few mHz a second; an engine near 120 sparks / s leaps)
+    int jump_bins = 6;           // a shift of the folded groups this big (of 64 per half-cycle, 0.78 ms): a jump
+    float instep_frac = 0.2f;    // in step: its fold bin holds at least this share of the reference's peak
 };
 
 struct Spark {
