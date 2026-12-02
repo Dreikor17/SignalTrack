@@ -1,0 +1,6 @@
+{"rf_hz": 325e6, "seconds": 15, "channels": 5, "radius_m": 0.3188, "seed": 23, "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2.0e6, "ring_db": -15, "ring_us": 1.0, "ring_hz": 4e5},
+ "line": {"hz": 60, "sigma_mhz": 16.5, "tau_s": 20},
+ "sources": [
+  {"name": "rectifier", "kind": "rectifier", "bearing": 80, "level_db": 22, "angle_deg": 100,
+   "ring": {"us": 3, "hz": 2e5, "rel_db": 0}}]}

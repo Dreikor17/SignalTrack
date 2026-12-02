@@ -1,0 +1,7 @@
+{"rf_hz": 325e6, "seconds": 15, "channels": 5, "radius_m": 0.3188, "seed": 22, "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2.0e6, "ring_db": -15, "ring_us": 1.0, "ring_hz": 4e5},
+ "line": {"hz": 60, "sigma_mhz": 16.5, "tau_s": 20},
+ "sources": [
+  {"name": "dimmer-90", "kind": "dimmer", "bearing": 120, "level_db": 25, "angle_deg": 90, "phase_deg": 0,
+   "ring": {"us": 2, "hz": 3e5, "rel_db": -6}},
+  {"name": "dimmer-45", "kind": "dimmer", "bearing": 250, "level_db": 20, "angle_deg": 45, "phase_deg": 120}]}
