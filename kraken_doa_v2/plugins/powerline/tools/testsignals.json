@@ -1,0 +1,17 @@
+[
+{
+ "id": "powerline-three",
+ "title": "Power-line noise: three arcing sources on three phases",
+ "description": "tools/scenes/pos_three.json, 10 s looped, at 325 MHz on the 3D-printed template's 400 MHz slot (UCA r 0.319 m): arcing hardware on phase A (60 deg), on phase C across a delta-wye (300 deg) and on phase B firing on one polarity only (200 deg), sparks 16-20 dB over the noise, a wandering 60 Hz mains. The plugin holds 5 s after the start, locks the mains (~3 s), then numbers each source after 5 s (Confirm after: 5). Expect three power-line talkers at those bearings in the DF panel; the Digital squelch makes the VFO's own bearing come from their sparks alone (all three together - pick one in the DF panel for its own). Added in the Dreikor17 fork.",
+ "rf_hz": 325000000.0,
+ "tuner_offset_hz": 0,
+ "seconds": 10,
+ "vfo": {"bw_khz": 2400, "opts": {"confirm": "5"}},
+ "commands": ["DEC_SQUELCH_METHOD:0:DIGITAL", "DEC_SQUELCH_ENABLE:0:1"],
+ "files": {"scene.json": {"$from": "{tools}/scenes/pos_three.json", "seconds": 10}},
+ "steps": [["{tools}/powerline_gen.py", "scene.json", "out.cu8"]],
+ "output": "out.cu8",
+ "expect": [{"bearing": 60}, {"bearing": 200}, {"bearing": 300}],
+ "tol_deg": 5
+}
+]

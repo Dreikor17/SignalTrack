@@ -5,7 +5,11 @@
 recording's truth.
 
   POWERLINE_DUMP=OUT.dump decoder --file OUT.cu8 --channels 5 [--opt line=50]
-  powerline_score.py OUT.cu8 OUT.dump [--json]
+        [--uca 0.3188 --rf 325e6 > OUT.out]
+  powerline_score.py OUT.cu8 OUT.dump [OUT.out] [--json]
+
+With the decoder's output of a --uca run (OUT.out) every numbered source's
+bearing (its talker "srcN") is checked against its true source's.
 
 What was held (the plugin's H lines: its start-up / retune guard,
 calibration noise, crowded chunks) is left out of the spark / group counts.
@@ -44,6 +48,24 @@ def main():
         sys.exit(2)
     base = sys.argv[1].rsplit('.', 1)[0]
     tr = json.load(open(base + '.truth.json'))
+    # optional: the decoder's own output of a --uca run - every talker's bearing
+    bearings = {}
+    outs = [a for a in sys.argv[3:] if not a.startswith('--')]
+    if outs:
+        on = False
+        for line in open(outs[0], encoding='utf-8', errors='replace'):
+            if line.startswith('talker bearings'):
+                on = True
+                continue
+            if on:
+                f = line.split()
+                if not f or not line.startswith('  '):
+                    on = False
+                    continue
+                if 'bearing' in f:
+                    bearings[f[0]] = float(f[f.index('bearing') + 1])
+        if bearings:
+            print('talkers: ' + ', '.join('%s %.1f deg' % kv for kv in sorted(bearings.items())))
     S = int(tr['samples'])
     sp, gr, holds, L, T = [], [], [], [], []
     for line in open(sys.argv[2]):
@@ -274,10 +296,21 @@ def main():
             else:
                 top, purity = -1, 0.0
             lab = names.get(int(top), 'no gap source') if top >= 0 else 'no gap source'
-            print('  #%d (key %d): numbered at %.1f s, %d groups, %.1f %% from %s' % (
-                num, key, true_t(k0), n, 100 * purity, lab))
-            out['source_detail'].append({'num': num, 'truth': lab, 'purity': round(float(purity), 4), 'groups': n,
-                                         'at_s': round(true_t(k0), 1)})
+            brg = ''
+            truth_b = next((s.get('bearing') for s in tr['sources'] if s['name'] == lab), None)
+            d = {'num': num, 'truth': lab, 'purity': round(float(purity), 4), 'groups': n, 'at_s': round(true_t(k0), 1)}
+            if ('src%d' % num) in bearings:
+                b = bearings['src%d' % num]
+                d['bearing'] = b
+                if truth_b is not None:
+                    err = (b - truth_b + 180) % 360 - 180
+                    d['bearing_err'] = round(err, 1)
+                    brg = ', bearing %.1f deg (true %.0f: %+.1f)' % (b, truth_b, err)
+                else:
+                    brg = ', bearing %.1f deg' % b
+            print('  #%d (key %d): numbered at %.1f s, %d groups, %.1f %% from %s%s' % (
+                num, key, true_t(k0), n, 100 * purity, lab, brg))
+            out['source_detail'].append(d)
         # every true source: its recurring groups after it was numbered - how many under its number
         for si, name in gap_names:
             mine = (det_src == si) & dc

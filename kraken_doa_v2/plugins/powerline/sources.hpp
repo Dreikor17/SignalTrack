@@ -87,6 +87,11 @@ public:
     // once a second: features, numbering, quiet / back, new sources; lines for the event log
     void tick(double now, bool locked, std::vector<std::string>& events);
     const std::deque<Source>& list() const { return src_; }
+    const Source* find(int key) const {
+        for (auto& s : src_)
+            if (s.key == key) return &s;
+        return nullptr;
+    }
     int confirmed() const;
     int tentative() const;
 

@@ -12,11 +12,14 @@ is a detector that stays silent until a source is confirmed by that pattern,
 gives every source its own ID and hands the receiver only that source's
 spark samples, so every bearing comes from the sparks alone.
 
-**Status: M3 - sources.** It finds sparks, groups them, keeps the groups that
-come back every mains cycle, locks onto the mains they keep step with, and
-turns them into numbered sources - each with a table row and a one-cycle
-plot. It does not give bearings yet: no talkers, and it never calls
-`valid()`. The milestones (M0 test scenes .. M6 live beside a Radar
+**Status: M4 - sources with their own bearings.** It finds sparks, groups
+them, keeps the groups that come back every mains cycle, locks onto the
+mains they keep step with, and turns them into numbered sources - each with
+a table row, a one-cycle plot and its OWN bearing in the 🗺 Map's 📡 DF
+panel, computed from its spark samples alone. With the VFO's squelch on
+"Digital", the VFO's own bearing comes from the confirmed sparks only (all
+sources together). The consistency checks (M5) and the field work (M6) are
+still to come. The milestones (M0 test scenes .. M6 live beside a Radar
 Engineers M330) and the reasoning behind every stage are in the build plan
 and the research report it rests on (kept outside the repository).
 
@@ -54,7 +57,7 @@ of samples), Calibration holds, Load (% of a core). Events: the lock found
 / lost, a phase jump set right, a source confirmed / quiet / back,
 calibration noise, clipping.
 
-## Stages built (M1, M2, M3)
+## Stages built (M1-M4)
 
 All counted in the plugin's own sample clock; processed in chunks of 2^15
 samples (13.65 ms), handed on one chunk late (a calibration that starts in
@@ -70,6 +73,7 @@ a chunk's tail drops that chunk too).
 | 5 mains lock | Every 0.5 s on the recurring groups of the last 3 s (>= 20 of them over >= 1 s): their times folded at twice the mains, Z^2_4 searched over 59.90-60.10 Hz (49.90-50.10) in 2.5 mHz steps, parabola-refined. A pass: p x 81 (the frequencies tried) < 1e-6, each half of the window on its own p < 1e-3, the best NOT at the end of the range (the real peak lies outside it), and within 15 mHz of the last frequency accepted (more the longer since: 15 mHz a step, at most 60 mHz - the grid drifts a few mHz a second, an engine near 120 sparks / s leaps). Locked after 3 passes in a row; lost after 2 failures (a window short of groups after a hold or a jump is excused). Tracked: a continuous phase at the frequency locked; every step the last 0.5 s of groups folded on it against a reference histogram (64 bins per half-cycle) - a shift is nudged half back (a PLL), one of >= 6 bins (0.78 ms) is a JUMP (samples the plugin never got): set right at once, the groups before it dropped from the search. Held (calibration, a guard): the lock is kept, the phase goes on. In step: a recurring group whose fold bin (+-1) holds >= 20 % of the reference's peak. A lock lost for less than 10 s keeps its phase (found again: the same reference, every source in its place); longer, a new reference | `line_hz`, `lock_*`, `jump_bins`, `instep_frac`, `phase_keep_s` |
 | 6 structure | Per source, over its last 5 s: sparks a group (median) >= 2 (unless Single-spark sources is On); 90 % of its groups within 30 % of the half-cycle (a dead zone round the zero crossings); not CLOCKWORK - jitter (the second difference of its times one mains cycle apart, MAD, / sqrt 6: free of the lock's own ~60 us phase noise and of drift) < 25 us together with lone sparks or sparks us apart (median gap < 20 us). Dimmers / rectifiers fire to the us (scenes: 1-5 us); gap groups wander (scenes: 105-175 us) | `src_occupancy_max`, `src_single_jitter_us`, `src_tight_us` |
 | 7 sources | While locked, each recurring group joins the source whose place in the half-cycle it is within max(0.33 ms, 3 sd of that source's groups, at most 0.67 ms) of AND whose direction it shares (\|v^H v\|^2 >= 0.5, ~35 degrees at 0.41 wavelength; followed slowly while driving) - an established source before a tentative one. Groups no source takes go to a 3 s pool: chained within 0.21 ms in the half-cycle, split by direction, >= 30 of them make a TENTATIVE source. Numbered (CONFIRMED) after `confirm` s (only while locked) when it was there (>= 3 groups) in >= 80 % of its seconds, has >= 10 groups / s and passes stage 6. QUIET after 5 s without groups, BACK at >= 10 / s, forgotten after `keep`. Its place follows its groups slowly (a third a second, only while locked: a phase that ran blind misplaces them). A tentative source within 0.33 ms of another, from the same direction (>= 0.8), is merged into it. Held seconds count neither way; held, nobody goes quiet or is dropped. A phase jump throws out the groups placed since it happened and any tentative source made only of them. A new phase reference: every source is placed again by its direction (>= 0.8) from its next 10 groups | `confirm_s`, `src_*`, `pool_s` |
+| 8 report | Every group of a numbered source: a talker packet `srcN` with its own covariance (its sparks' unclipped samples, every antenna) + `valid()` - the details under M4 below | `report()` in decoder.cpp |
 
 Changes from the plan's stages: the plugin is not told the array's
 geometry, so the spatial check is geometry-free (one source, even antennas)
@@ -205,5 +209,34 @@ show in the T dump lines' `why`. A carrier keying on and off (M1) costs
 time. Same-phase sources from one direction (two poles in a line, seen end
 on) stay one source until M5's mixed-source check.
 
-Not covered yet: real recordings, a live receiver, Windows, a retune (the
-fingerprint library), bearings (M4).
+**M4 (2026-12-01, this PC).** Stage 8: every group of a numbered source
+(confirmed, placed) goes to the DoA as a talker packet `srcN` ("Power-line
+source N" - the key of its table row, so a click on the row selects it in
+the DF panel; its plot's marker names it too) carrying its OWN covariance:
+the sum of x x^H over its sparks' unclipped samples on every antenna (the
+samples above 10 dB, nothing between the sparks), start / end = its first
+spark - 1 to its last + 2 samples (the weight it gets in the Digital
+squelch's average), avg 2 s, kept as long as the source is listed; and
+`valid()` (no span: the packet holds the samples) for the Digital squelch.
+A forgotten source is taken out of the DF panel (`talker_forget`). Not
+from a clipped spark, a source being placed again, or one antenna.
+
+| Test | Result |
+|---|---|
+| Offline, every scene (`decoder --file --channels 5 --uca 0.3188`, the plugin's covariance "by code") | every numbered source within 0.1 degrees of its true bearing: pos_one 60.0, pos_three 60.0 / 299.9 / 200.0, pos_same_phase 60.0 / 200.0 (one phase, two places), pos_weak 139.9, pos_50hz 100.0, pos_drift_drops 330.0, pos_jumps 59.9, pos_cycling 249.9, mix_source_calibration 60.0, mix_source_ignition 59.9 (no talker for the V8). Every negative scene: no talker, VALID FRAMES 0 |
+| End to end: the stock receiver image (krakensdr:local) with this plugin copied in, its debug playback of the scenes (10-18 s, looped, real time), read over its WebSocket and its AI assistant's `get_bearings` | `powerline-three` (the catalogue entry below): talkers at 60.0 / 300.0 / 200.0 in the DF panel, ~230 packets / s, 99 % taken. `powerline-one` with the Digital squelch: talker 60.0, **the VFO's own bearing 60.2** (confidence 1.0). `powerline-cal` (calibration noise bursts, Digital squelch): "holding: calibration noise", **no packet during a burst or its 1 s guard** (the DoA's packet count flat), the mains lock kept, talker 60.0, VFO 59.9. Plugin 8 % of a core of this PC in the receiver |
+
+With several sources the VFO's own bearing (Digital squelch) is one
+estimate over all their sparks together - the three-source playback read
+199.2 - so read each source's bearing in the DF panel; a Focus option (M5)
+is to make the VFO's follow one source.
+
+**Debug playback:** `tools/testsignals.json` - `powerline-three` (three
+sources on three phases, 10 s looped, Confirm after 5, Digital squelch on):
+Setup -> Debug Playback -> Generate, then Play; the plugin's tools make the
+recording (`powerline_gen.py`, numpy + scipy as for the other entries).
+
+Not covered yet: real recordings, a live receiver with a KrakenSDR,
+Windows, a retune (the fingerprint library), the receiver's own
+calibration flag reaching the plugin (the playback never sets it - the
+plugin's own noise-burst test is what held it here).

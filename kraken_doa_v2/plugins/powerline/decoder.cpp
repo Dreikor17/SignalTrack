@@ -9,10 +9,12 @@
 //   M2: stages 4-5 - a group must come back one mains cycle later from the
 //   same direction, and those that do must be locked to the mains (its
 //   frequency found and tracked, jumps in its phase set right).
-//   M3 (this): stages 6-7 - sources: where their groups gather in the
+//   M3: stages 6-7 - sources: where their groups gather in the
 //   half-cycle, from about one direction, numbered once they have lasted and
 //   look like gap noise; a table row and a one-cycle plot each.
-// No bearings yet: no talkers, never valid(). Every antenna (process_multi)
+//   M4 (this): stage 8 - every numbered source a talker: each of its groups
+//   a packet carrying its own covariance (its unclipped spark samples of every
+//   antenna), and valid() for the Digital squelch. Every antenna (process_multi)
 // in coherent mode with DoA on, antenna 0 otherwise. POWERLINE_DUMP=<file>:
 // every event, group, hold, lock evaluation and source as text lines
 // (tools/powerline_score.py reads them).
@@ -119,10 +121,11 @@ private:
         host.table_keep(std::max(600.0, par_.src_keep_s + 60));
         prev_ = pl::Stats{};
         g1_ = g2_ = pg1_ = pg2_ = cand_ = pcand_ = instep_ = pinstep_ = 0;
+        base_t_ = host.time();   // the time of the plugin's sample 0 (start() runs before the block)
         last_ = pl::LockReport{};
         next_facts_ = static_cast<uint64_t>(rate_);
         host.fact("Mode", m >= 2 ? fmt("%d antennas", m) : "antenna 0 only - bearings need coherent mode with DoA on");
-        host.fact("Version", "M3: sparks, groups, the mains lock and sources - bearings come in a later version");
+        host.fact("Version", "M4: sources with their own bearings (the DF panel); the consistency checks come in a later version");
         if (again) host.event(fmt("Starting afresh with %d antenna%s (held %.0f s)", m, m == 1 ? "" : "s", par_.reset_guard_s), 5);
         started_ = true;
     }
@@ -214,6 +217,11 @@ private:
                     gi.spark_db.push_back(g.lv[i]);
                 }
                 key = src_.add(gi, lock_.locked());
+                // stage 8: a numbered source's group goes to the DoA as a packet
+                // carrying its OWN covariance - its unclipped spark samples of
+                // every antenna, nothing between them
+                const pl::Source* s = key > 0 ? src_.find(key) : nullptr;
+                if (s && s->state == pl::Sources::CONFIRMED && s->anchored && g.has_v && g.m >= 2) report(*s, g);
             }
         }
         if (dump_)
@@ -253,9 +261,14 @@ private:
                                  fmt("%.0f", s.jitter_us), fmt("%.0f", s.level), fmt("%.0f %%", 100 * s.duty), flags});
         }
         for (auto& k : rows_)
-            if (std::find(now_rows.begin(), now_rows.end(), k) == now_rows.end()) host.table_remove(k);
+            if (std::find(now_rows.begin(), now_rows.end(), k) == now_rows.end()) {
+                host.table_remove(k);
+                host.talker_forget(k);   // forgotten: out of the DF panel too
+            }
         rows_ = now_rows;
-        host.fact("Sources", fmt("%d confirmed, %d tentative", src_.confirmed(), src_.tentative()));
+        host.fact("Sources", fmt("%d confirmed, %d tentative; to the DoA: %.0f groups / s", src_.confirmed(), src_.tentative(),
+                                 static_cast<double>(packets_ - ppackets_)));
+        ppackets_ = packets_;
         // one plot per confirmed source (the 4 busiest): its sparks over one
         // mains cycle in the last 2 s, as a signature analyser shows them
         std::vector<const pl::Source*> act;
@@ -283,6 +296,11 @@ private:
                         p.y[static_cast<size_t>(b)] = std::max(p.y[static_cast<size_t>(b)], g.spark_db[i]);
                     }
                 }
+                // a marker on its strongest bin, naming its talker: a click
+                // shows its bearing alone on the map
+                const auto pk = std::max_element(p.y.begin(), p.y.end());
+                if (*pk > 0)
+                    p.markers.push_back({p.x0 + p.dx * static_cast<double>(pk - p.y.begin()), fmt("#%d", s.num), fmt("src%d", s.num)});
             } else {
                 p.title = "(no source)";
             }
@@ -349,6 +367,27 @@ private:
     uint64_t g1_ = 0, g2_ = 0, pg1_ = 0, pg2_ = 0, cand_ = 0, pcand_ = 0, instep_ = 0, pinstep_ = 0;
     FILE* dump_ = nullptr;
     double busy_s_ = 0;
+    double base_t_ = 0;          // host.time() of sample 0
+    uint64_t packets_ = 0, ppackets_ = 0;
+
+    void report(const pl::Source& s, const pl::Group& g) {
+        kp::Talker t;
+        t.id = fmt("src%d", s.num);   // = its table row's key: a click on the row selects it in the DF panel
+        t.label = fmt("Power-line source %d", s.num);
+        t.start_s = base_t_ + (static_cast<double>(g.first) - 1) / rate_;
+        t.end_s = base_t_ + (static_cast<double>(g.last) + 2) / rate_;
+        t.packet = true;
+        t.avg_s = 2.0;                // ~200 groups averaged: a fixed source, sparks every half-cycle
+        t.keep_s = par_.src_keep_s;
+        t.m = g.m;
+        t.cov.assign(g.R.begin(), g.R.begin() + g.m * g.m);
+        double tr = 0;
+        for (int i = 0; i < g.m; i++) tr += t.cov[static_cast<size_t>(i * g.m + i)].real();
+        if (!(tr > 0)) return;
+        host.talker(t);
+        host.valid();                 // the Digital squelch opens on it (no span: the packet holds the samples)
+        packets_++;
+    }
 };
 
 KRAKEN_PLUGIN(PowerlineDecoder,
@@ -356,8 +395,8 @@ KRAKEN_PLUGIN(PowerlineDecoder,
                .name = "Power-line noise (arcing)",
                .category = "RFI",
                .description = "Arcing on power-line hardware (gap discharge): spark groups locked to the mains. "
-                              "Lock the VFO on the band (e.g. 325 MHz). M3: sources in a table and one-cycle plots - no bearings yet.",
-               .version = "0.3",
+                              "Lock the VFO on the band (e.g. 325 MHz). M4: every source its own bearing in the DF panel; Digital squelch: only its sparks.",
+               .version = "0.4",
                .sample_rate = 2400000,
                .min_vfo_rate = 2400000,
                .author = "Dreikor17",
