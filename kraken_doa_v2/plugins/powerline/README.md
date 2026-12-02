@@ -270,6 +270,10 @@ The debug playback restarts the plugin process at every Play, so a playback
 can't test the retune - hence digi_test (built from the receiver's own
 sources, `tools/digi_test.cpp`'s header).
 
+Windows: the four sources compile with MinGW-w64 GCC 12 (`-fsyntax-only`, the
+plugins Makefile's Windows flags, `-Wall -Wextra`) without a warning - not
+built or run on Windows yet.
+
 Not covered yet: real recordings, a live receiver with a KrakenSDR,
 Windows, the receiver's own calibration flag reaching the plugin (the
 playback never sets it - the plugin's own noise-burst test is what held it
