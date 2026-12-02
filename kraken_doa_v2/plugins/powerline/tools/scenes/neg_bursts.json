@@ -1,0 +1,11 @@
+{"rf_hz": 325000000.0,
+ "seconds": 15,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 26,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0},
+ "decoder_opts": {"confirm": "5"},
+ "sources": [
+  {"name": "adsb-like", "kind": "bursts", "bearing": 170, "level_db": 25, "rate_hz": 50, "width_us": 120, "offset_hz": 300000.0, "chip_us": 0.5},
+  {"name": "tdma-30ms-every-60ms", "kind": "bursts", "bearing": 230, "level_db": 15, "period_ms": 60, "width_us": 30000, "offset_hz": -500000.0, "chip_us": 0}]}

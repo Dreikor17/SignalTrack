@@ -1,0 +1,10 @@
+{"rf_hz": 325000000.0,
+ "seconds": 18,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 28,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0},
+ "decoder_opts": {"confirm": "5"},
+ "sources": [
+  {"name": "noise-source", "kind": "calibration", "level_db": 25, "times": [[3.0, 1.0], [9.0, 0.5], [14.0, 2.0]]}]}

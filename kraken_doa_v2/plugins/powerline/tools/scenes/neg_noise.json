@@ -1,0 +1,10 @@
+{"rf_hz": 325000000.0,
+ "seconds": 30,
+ "channels": 5,
+ "radius_m": 0.3188,
+ "seed": 21,
+ "noise_lsb": 4.0,
+ "rx": {"bw_hz": 2000000.0},
+ "decoder_opts": {"confirm": "5"},
+ "sources": [
+  ]}

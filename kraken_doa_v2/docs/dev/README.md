@@ -10,6 +10,7 @@ every session needs and points here.
 | `array-calculator.md` | Antenna array calculator |
 | `array-template.md` | 3D-printed template: slots in place of the Radius box, the best slot for the VFOs (added in the Dreikor17 fork) |
 | `gps-bridge.md` | GPS bridge: a USB GPS on Windows for KrakenPi GPS - Port / Baud, Refresh, Connect (added in the Dreikor17 fork) |
+| `plugin-powerline.md` | Power-line noise (arcing) plugin: sparks locked to the mains -> sources with their own bearings (added in the Dreikor17 fork) |
 | `array-calibration.md` | Array calibration from ADS-B aircraft |
 | `configuration.md` | Configuration, MUSIC DoA, UCA element ordering |
 | `debug-playback.md` | Debug playback |
