@@ -65,6 +65,12 @@ of samples), Calibration holds, Load (% of a core). Events: the lock found
 / lost, a phase jump set right, a source confirmed / quiet / back,
 calibration noise, clipping.
 
+**Decoder data log** (the decoder tab's Logging on "Log All": `decoder_logs/powerline/`):
+the events, and one line per recurring group - `t=` (receiver time, s) `src=` (its
+source, 0 = none yet) `n=` `span_us=` `lvl=` (dB over the floor) `ph_ms=` (its place in
+the half-cycle, -1 = no phase) `f=` (the locked mains, 0 = none) [`clipped=`]
+`sparks_us_db=` (each spark: us after the first : dB). About 120 lines a second a source.
+
 ## Stages built (M1-M4)
 
 All counted in the plugin's own sample clock; processed in chunks of 2^15

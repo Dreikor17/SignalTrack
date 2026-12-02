@@ -236,6 +236,19 @@ private:
                     (focus_ == 0 || focus_ == s->num))
                     report(*s, g);
             }
+            // the decoder data log (Log All): one line per recurring group -
+            // when, which source (0 = none yet), its sparks, span, level, its
+            // place in the half-cycle and the mains frequency then
+            if (host.raw_wanted()) {
+                const pl::Source* s = key > 0 ? src_.find(key) : nullptr;
+                std::string sp;
+                for (size_t i = 0; i < g.pos.size(); i++)
+                    sp += fmt("%s%.0f:%.1f", i ? "," : "", (static_cast<double>(g.pos[i] - g.first)) / rate_ * 1e6, g.lv[i]);
+                host.raw(fmt("t=%.6f src=%d n=%d span_us=%.0f lvl=%.1f ph_ms=%.3f f=%.4f%s sparks_us_db=%s",
+                             base_t_ + ge.t, s ? s->num : 0, g.n, static_cast<double>(g.last - g.first) / rate_ * 1e6, g.peak_db,
+                             lock_.phase_valid() ? lock_.fold(ge.t) * 500.0 / par_.line_hz : -1.0, lock_.locked() ? lock_.f() : 0.0,
+                             g.nclip ? fmt(" clipped=%d", g.nclip).c_str() : "", sp.c_str()));
+            }
         }
         if (dump_)
             std::fprintf(dump_, "G,%llu,%llu,%d,%d,%.1f,%.3f,%d,%d,%d,%d\n", static_cast<unsigned long long>(g.first),
