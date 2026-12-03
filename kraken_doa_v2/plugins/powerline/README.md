@@ -12,7 +12,10 @@ is a detector that stays silent until a source is confirmed by that pattern,
 gives every source its own ID and hands the receiver only that source's
 spark samples, so every bearing comes from the sparks alone.
 
-**Status: M5 - built; the field work (M6) is next.** It finds sparks, groups
+**Status: M6 - the field work, under way (the first recordings: 2026-12-02).**
+M6 added the **comb** (mains-locked pulsing in the wideband power, heard
+where single sparks are too weak to count - see the M6 section below) and
+the **same place** flag. It finds sparks, groups
 them, keeps the groups that come back every mains cycle, locks onto the
 mains they keep step with, and turns them into numbered sources - each with
 a table row, a one-cycle plot and its OWN bearing in the 🗺 Map's 📡 DF
@@ -22,7 +25,8 @@ sources together - or one, with Focus). Each source is checked for being
 MIXED (two places at once: split in two when it can be), CYCLING (a
 thermostat / doorbell / timer rhythm), which HALVES of the cycle it fires in,
 and after a retune for the SIGNATURE of a source heard at another
-frequency. Not yet tried on a real KrakenSDR or real recordings (M6). The milestones (M0 test scenes .. M6 live beside a Radar
+frequency. Replayed on four real recordings (M6, below); not yet run live
+with the array. The milestones (M0 test scenes .. M6 live beside a Radar
 Engineers M330) and the reasoning behind every stage are in the build plan
 and the research report it rests on (kept outside the repository).
 
@@ -52,18 +56,24 @@ from cycle to cycle), Level dB, Duty (share of the last minute it was
 there), Halves (both / one: which polarities it fires on), Flags ("sparks
 us apart (restrikes?)"; "placing it again" after a new phase reference;
 "MIXED: more than one direction"; "cycles on ~X s, off ~Y s (thermostat /
-doorbell / timer?)"; "signature of #N at F MHz"; "in focus"). **Plots** (up to 4, the busiest sources): each
+doorbell / timer?)"; "signature of #N at F MHz"; "same place as #N" (M6: the
+direction of an earlier-numbered source); "in focus"). **Plots** (up to 4, the busiest sources): each
 source's sparks over one mains cycle in the last 2 s - what a signature
 analyser shows (where the cycle starts is arbitrary).
 
-Facts: Mode, Noise floor (dBFS), Status (listening / holding), Sparks per
+Facts: Mode, Noise floor (dBFS), Status (listening / holding; "mains-locked
+pulsing heard, its sparks too weak yet to count one by one" while the comb
+hears it and nothing is locked), Mains pulsing (M6, the comb: arc-like or
+device-like, where in the cycle, the frequency, how many times chance - or
+not heard), Sparks per
 second (and the candidate events they came from), Groups per second (2+
 sparks / single), Recurring groups per second (and how many in step with
 the lock), Mains (the frequency locked, or the best one and its p-value),
 Sources (confirmed / tentative), Rejected per second by check, Clipping (%
 of samples), Calibration holds, Load (% of a core). Events: the lock found
-/ lost, a phase jump set right, a source confirmed / quiet / back,
-calibration noise, clipping.
+/ lost, a phase jump set right, a source confirmed / quiet / back, a source
+at the same place as another, mains-locked pulsing heard (and its shape) /
+gone, calibration noise, clipping.
 
 **Decoder data log** (the decoder tab's Logging on "Log All": `decoder_logs/powerline/`):
 the events, and one line per recurring group - `t=` (receiver time, s) `src=` (its
@@ -88,7 +98,8 @@ a chunk's tail drops that chunk too).
 | 6 structure | Per source, over its last 5 s: sparks a group (median) >= 2 (unless Single-spark sources is On); 90 % of its groups within 30 % of the half-cycle (a dead zone round the zero crossings); not CLOCKWORK - jitter (the second difference of its times one mains cycle apart, MAD, / sqrt 6: free of the lock's own ~60 us phase noise and of drift) < 25 us together with lone sparks or sparks us apart (median gap < 20 us). Dimmers / rectifiers fire to the us (scenes: 1-5 us); gap groups wander (scenes: 105-175 us) | `src_occupancy_max`, `src_single_jitter_us`, `src_tight_us` |
 | 7 sources | While locked, each recurring group joins the source whose place in the half-cycle it is within max(0.33 ms, 3 sd of that source's groups, at most 0.67 ms) of AND whose direction it shares (\|v^H v\|^2 >= 0.5, ~35 degrees at 0.41 wavelength; followed slowly while driving) - an established source before a tentative one. Groups no source takes go to a 3 s pool: chained within 0.21 ms in the half-cycle, split by direction, >= 30 of them make a TENTATIVE source. Numbered (CONFIRMED) after `confirm` s (only while locked) when it was there (>= 3 groups) in >= 80 % of its seconds, has >= 10 groups / s and passes stage 6. QUIET after 5 s without groups, BACK at >= 10 / s, forgotten after `keep`. Its place follows its groups slowly (a third a second, only while locked: a phase that ran blind misplaces them). A tentative source within 0.33 ms of another, from the same direction (>= 0.8), is merged into it. Held seconds count neither way; held, nobody goes quiet or is dropped. A phase jump throws out the groups placed since it happened and any tentative source made only of them. A new phase reference: every source is placed again by its direction (>= 0.8) from its next 10 groups | `confirm_s`, `src_*`, `pool_s` |
 | 8 report | Every group of a numbered source: a talker packet `srcN` with its own covariance (its sparks' unclipped samples, every antenna) + `valid()` - the details under M4 below. Focus: one source only | `report()` in decoder.cpp |
-| 9 consistency | Per numbered source, every second. HALVES: its groups' places in the whole cycle fall near c or c + 1/2; \|a - b\| / (a + b) > 0.8 = one polarity. MIXED: lambda2 / lambda1 of the sum of its groups' direction outer products over 3 s >= 0.08 for 3 s in a row (single sources in the scenes: <= 0.010, one driving past included) - an event, a flag; then a SPLIT by spherical 2-means started from the mean direction +- the spread: both parts >= 25 % of its groups, \|c0^H c1\|^2 < 0.85, and both present in >= 50 % of its half-second bins (a bearing that swung while driving shows one then the other: no split); the part nearer its own direction keeps its number, the other a new one, and the old talker is forgotten (its bearing so far mixed two places). Groups go to the source of the closer direction when two share a place. CYCLING: 3+ quiet stretches, on and off times each varying < 35 % (sd / mean) - the times as heard: the lock comes back ~3 s after the source does, so "on" reads short. SIGNATURE: a retune keeps the numbered sources' (sparks a group, span, halves) at the old frequency; a newly numbered source matching exactly one of another frequency (+-1 spark, span x 0.6-1.67, the same halves) gets a hint and an event - never the same number (a direction doesn't carry across frequencies; numbers go on counting over a retune) | `mixed_min`, `split_*`, `cycle_cv_max` |
+| comb (M6) | Hot 10 us bins: the strongest sample's power averaged over the antennas, each over its own floor, >= 10 dB (13 dB with one antenna); held samples never count; more than 10 hot bins in a row (100 us: a carrier keying up, a hum clipping at its peaks, a long burst - not sparks) are dropped whole (a TDMA carrier every 60 ms against the chunks' own floors made a comb at 8 x 16.67 - 73.24 = 60.09 Hz without it). Binned at 0.1 ms; every 0.5 s the last 3 s: Z^2_10 over the hot bins at 10 harmonics of the mains FUNDAMENTAL (one polarity counts too), searched over 59.90-60.10 Hz (49.90-50.10) in 5 mHz steps, parabola-refined, against the largest Z^2_10 over four bands as wide off the mains (x 1.022 / 1.045 / 1.068 / 1.092: no harmonic up to the 10th lands on the mains' - hot bins come in bursts, so chance is measured, not assumed). A pass: >= 4 x that, >= 60, >= 30 hot bins, the best not within 10 mHz of the range's end, not SOLID; heard after 2 passes in a row within 20 mHz, gone after 4 failures; held: nothing changes. Folded over one cycle at the frequency found (64 bins): the bins clearly over the median bin are where it fires - 1 or 2 halves of the cycle (the far half >= 25 % of the near one); its widest run of them <= 0.6 ms = at one instant (DEVICE-LIKE: a dimmer, a rectifier, a power supply, an engine held at 120 sparks / s), else ARC-LIKE; more than 30 % of their 10 us bins hot = SOLID (an arc at 50 ft: 3-4 %). A fact, events and the Status line only: no source, no bearing (yet) | `comb_*` |
+| 9 consistency | Per numbered source, every second. HALVES: its groups' places in the whole cycle fall near c or c + 1/2; \|a - b\| / (a + b) > 0.8 = one polarity. MIXED: lambda2 / lambda1 of the sum of its groups' direction outer products over 3 s >= 0.08 for 3 s in a row (single sources in the scenes: <= 0.010, one driving past included) - an event, a flag; then a SPLIT by spherical 2-means started from the mean direction +- the spread: both parts >= 25 % of its groups, \|c0^H c1\|^2 < 0.85, and both present in >= 50 % of its half-second bins (a bearing that swung while driving shows one then the other: no split); the part nearer its own direction keeps its number, the other a new one, and the old talker is forgotten (its bearing so far mixed two places). Groups go to the source of the closer direction when two share a place. CYCLING: 3+ quiet stretches, on and off times each varying < 35 % (sd / mean) - the times as heard: the lock comes back ~3 s after the source does, so "on" reads short. SIGNATURE: a retune keeps the numbered sources' (sparks a group, span, halves) at the old frequency; a newly numbered source matching exactly one of another frequency (+-1 spark, span x 0.6-1.67, the same halves) gets a hint and an event - never the same number (a direction doesn't carry across frequencies; numbers go on counting over a retune). SAME PLACE (M6): a numbered source whose direction matches an earlier-numbered active one (\|v^H v\|^2 >= 0.9) gets "same place as #N" and an event with how far apart they are in the half-cycle - two gaps on one pole (or one gap firing twice), one place to find; two poles in a line from the array look alike too | `mixed_min`, `split_*`, `cycle_cv_max`, `src_same_sim` |
 
 Changes from the plan's stages: the plugin is not told the array's
 geometry, so the spatial check is geometry-free (one source, even antennas)
@@ -110,6 +121,70 @@ bearing - the direction spread (mixed) stands in; a coherent reflection
 (re-radiating hardware) is one wavefront and can't be told from the
 directions alone; day-only / night-only flags are not built (they need hours
 of a wall clock: M6).
+
+## M6: the field recordings (2026-12-02)
+
+Four 30 s IQ recordings (Full band: every antenna, 2.4 MHz at 325.022 MHz,
+gain 29.7 dB) at one arcing pole, the five antennas on a truck - its
+aluminium roof left no array geometry, so the bearings mean nothing, but
+the antennas' different patterns still tell directions apart. Replayed with
+the settings used there (Spark threshold 10, Confirm after 10 s; the first
+5 s are the start-up guard):
+
+| Recording | Spark stages (M1-M5) | The comb (M6) |
+|---|---|---|
+| ~500 ft | 393 sparks / s, nothing recurring, no lock, no source | arc-like (one half of the cycle, 3.6 ms, 59.98 Hz) from 6.5 s, 10-30 x chance |
+| ~50 ft | lock 60.010 Hz at 7.6 s; sources #1 and #2 at 18 s ("same place") | arc-like (both halves, 3.5-3.9 ms), up to 214 x |
+| truck: engine off, on at ~3 s, driving off from ~15 s | lock 59.987 Hz at 7.6 s; #1 and #2 at 18 s; both MIXED and split (#3, #4) as the truck drove off | arc-like, up to 224 x |
+| driving up from ~500 ft | lock 59.997 Hz at 8.1 s; #1 and #2 at 19 s | arc-like from 6.0 s (16 x), 199 x at the end |
+
+What they showed:
+
+- **The comb hears what the spark stages can't.** At 500 ft single sparks
+  never cleared the threshold on 3 of 5 antennas (most of the 393 / s were
+  other impulses, spread evenly over the cycle), but the mains comb in the
+  antennas' averaged power stood 10-30 times over chance in every window.
+- **One pole, two spark populations.** Its groups' middles fell in two
+  clusters 2.4 ms apart in the half-cycle (1.2-2.3 and 3.5-5.0 ms, about
+  1 ms empty between), from one direction, both polarities each, and firing
+  in the same half-cycle more often than chance (63 % of the half-cycles
+  with either): two gaps on one piece of hardware, or one gap firing twice.
+  Hence the SAME PLACE flag rather than a merge. Their sparks overlap in
+  time (a group spans 1.6-2.4 ms), so the sparks' own fold looks like one
+  5 ms window - the groups' middles are what separate them.
+- **Real gap groups:** 6-7 sparks, 1.5-2.4 ms, cycle-to-cycle jitter
+  30-155 us, every half-cycle (100 % duty); the scenes' groups are
+  narrower (0.4-1.6 ms).
+- **The receiver's noise is about 1 LSB** rms per I / Q at 29.7 dB (-36 to
+  -43 dBFS per antenna); the scenes use 4 LSB.
+- **The truck:** a carrier at exactly 324.000 MHz from the ignition (a clock
+  harmonic, warming: -0.7 kHz in 26 s) and +2.6-2.8 dB of floor on two
+  antennas - neither made a spark, a group or a source. Every source was the
+  pole: its direction signature matched by PLACE across the recordings
+  (parked at one spot: 0.87-0.99; driving off: 0.15-0.32 against it).
+- **No calibration hold** in any recording, and the recorder's calibration
+  flag stayed off throughout.
+- Not explained: live on the laptop (M5, Windows) beside the pole, ~10 min
+  before these, the plugin counted only ~35 sparks / s and nothing recurred;
+  the same plugin locks on these recordings, offline and through the
+  receiver's own playback (Linux).
+
+**The comb on every scene** (2026-12-03; every other stage's scores
+unchanged from M5, line for line):
+
+| Scenes | Mains pulsing |
+|---|---|
+| every pos_* and mix_* (gap sources: one, three on A / B / C, weak, 50 Hz, drifting with drops, jumps, cycling, moving, at one phase in two places, beside calibration noise / an idling V8) | ARC-LIKE, 1.0-1.8 ms (the scenes' groups are narrower than the field's 3-4 ms), 116-648 x chance |
+| neg_dimmer, neg_rectifier, neg_single_regular (a dimmer and a rectifier, single sparks on), neg_ignition_steady (an engine held at 120.00 sparks / s), neg_hum_clip | DEVICE-LIKE: at one instant (0.3-0.5 ms) in both halves, 188-260 x |
+| neg_noise, neg_calibration, neg_fence, neg_ignition (a V8 wandering 1 %) | not heard (at most 1 pass, never heard) |
+| neg_bursts (ADS-B-like + TDMA every 60 ms) | not heard - before the run-length rule, heard in 14 of 20 evaluations at 60.09 Hz |
+| The field recordings | ARC-LIKE, 3.1-3.9 ms (above); the 500 ft one heard 1.5 s after the start-up guard |
+
+End to end (the test receiver on this PC, the 500 ft recording through the
+receiver's own playback): Status "listening - mains-locked pulsing heard,
+its sparks too weak yet to count one by one", Mains pulsing "arc-like:
+spread over 2.9-3.6 ms in one half of the cycle, 59.98 Hz, 12-26 x chance".
+The comb costs about 1 % of a core (Load 6-9 % on the field recordings).
 
 ## Tools (`tools/`)
 
@@ -276,11 +351,11 @@ The debug playback restarts the plugin process at every Play, so a playback
 can't test the retune - hence digi_test (built from the receiver's own
 sources, `tools/digi_test.cpp`'s header).
 
-Windows: the four sources compile with MinGW-w64 GCC 12 (`-fsyntax-only`, the
-plugins Makefile's Windows flags, `-Wall -Wextra`) without a warning - not
-built or run on Windows yet.
+Windows: the five sources compile with MinGW-w64 GCC 12 (`-fsyntax-only`, the
+plugins Makefile's Windows flags, `-Wall -Wextra`) without a warning. M5 ran
+on the field laptop (Windows, `build_windows.bat`); M6 not yet.
 
-Not covered yet: real recordings, a live receiver with a KrakenSDR,
-Windows, the receiver's own calibration flag reaching the plugin (the
-playback never sets it - the plugin's own noise-burst test is what held it
-here), day / night flags. M6 is the field work beside the M330.
+Not covered yet: the array in the field (bearings against the pole), M6 on
+a live receiver, the receiver's own calibration flag reaching the plugin
+(the playback never sets it - the plugin's own noise-burst test is what
+held it here), day / night flags.

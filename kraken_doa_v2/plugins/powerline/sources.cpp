@@ -456,6 +456,7 @@ void Sources::tick(double now, bool locked, std::vector<std::string>& events) {
         stage9(src_[i], now, events);
         if (src_[i].mixed_flag && src_[i].state == CONFIRMED) split(i, now, events);
     }
+    same_place(events);
     if (locked) create(now);
 }
 
@@ -691,6 +692,31 @@ bool Sources::split(size_t i, double now, std::vector<std::string>& events) {
     events.push_back(fmt("Source %d split: its sparks came from two directions at once - the other one is now Source %d "
                          "(another place, or a reflection of it)", s.num, t.num));
     return true;
+}
+
+// M6: a numbered source from the direction of an earlier-numbered one
+// (both active) is at the same place - its timing apart, so two gaps (or one
+// firing twice), but one pole to find. A direction is only what the antennas
+// see: two poles in a line from the array look alike too
+void Sources::same_place(std::vector<std::string>& events) {
+    for (auto& s : src_) {
+        if (s.num <= 0 || s.state != CONFIRMED || !s.has_v) continue;
+        const Source* o = nullptr;
+        for (auto& t : src_) {
+            if (&t == &s || t.num <= 0 || t.num >= s.num || t.state != CONFIRMED || !t.has_v || t.m != s.m) continue;
+            if (similarity(s.v.data(), t.v.data(), s.m) < p_.src_same_sim) continue;
+            if (!o || t.num < o->num) o = &t;
+        }
+        if (!o) continue;   // kept while either is quiet: still the same place
+        if (o->num != s.same_as) {
+            const double ms = 500.0 / p_.line_hz;
+            const double d = s.anchored && o->anchored ? std::fabs(cdiff(s.centre, o->centre)) * ms : -1;
+            events.push_back(fmt("Source %d is at the same place as Source %d (the same direction)%s: two gaps on one piece of "
+                                 "hardware, or one gap firing twice (two phase conductors' sparks sit %.2f ms apart)",
+                                 s.num, o->num, d >= 0 ? fmt(", %.2f ms apart in the half-cycle", d).c_str() : "", ms / 3));
+        }
+        s.same_as = o->num;
+    }
 }
 
 void Sources::remember(double rf_hz) {

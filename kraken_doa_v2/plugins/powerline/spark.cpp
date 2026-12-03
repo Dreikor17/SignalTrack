@@ -91,6 +91,13 @@ void Detector::configure(int m, double rate, const Params& p) {
     for (auto& r : ring_) std::fill(std::begin(r), std::end(r), cf{});
     st = Stats{};
     marks.clear();
+    hot.clear();
+    hbin_ = UINT64_MAX;
+    hmax_ = 0;
+    hrun0_ = 0;
+    hrun_ = 0;
+    hbin_n_ = static_cast<uint64_t>(std::max<long long>(1, std::llround(rate_ * 10e-6)));
+    hot_thr_ = std::pow(10.0f, (p_.comb_db + (m_ == 1 ? 3.0f : 0.0f)) / 10);
     guard(p_.reset_guard_s);
 }
 
@@ -276,6 +283,18 @@ void Detector::chunk(std::vector<Spark>& out) {
             clipped = clipped || std::fabs(v.real()) >= clip || std::fabs(v.imag()) >= clip || std::norm(v) >= clip_abs2;
         }
         st.clipped_samples += clipped;
+        // M6, the comb: the strongest sample of every 10 us bin - the
+        // antennas' power averaged, each over its own floor (a clipped one
+        // counts as strong)
+        {
+            const uint64_t hb = p / hbin_n_;
+            if (hb != hbin_) {
+                if (hbin_ != UINT64_MAX) hot_bin(hbin_, hmax_ >= hot_thr_);
+                hbin_ = hb;
+                hmax_ = 0;
+            }
+            hmax_ = std::max(hmax_, clipped ? std::numeric_limits<float>::max() : qsum / static_cast<float>(m));
+        }
         const bool cand = p_.use_sum ? qsum >= p_.sum_thr : (nlo >= needc && qmax >= hi);
         cand_n += cand;
         if (open_ && p - last_cand_ > static_cast<uint64_t>(p_.merge_gap)) {
@@ -332,6 +351,25 @@ void Detector::chunk(std::vector<Spark>& out) {
     if (!closing_.empty()) d = std::min(d, closing_.front().pos);
     if (open_) d = std::min(d, ev_.a);
     done_ = std::max(done_, d);
+}
+
+// M6, the comb: a 10 us bin is complete. Hot bins in a row are a run; a run
+// of at most comb_run_max is impulses (sparks, a dimmer's edge) and goes to
+// the comb, a longer one is something solid (a carrier keying up, a hum
+// clipping, a long burst) and is dropped whole. A gap in the bins (held
+// samples) ends a run too
+void Detector::hot_bin(uint64_t b, bool is_hot) {
+    if (is_hot && hrun_ > 0 && b == hrun0_ + static_cast<uint64_t>(hrun_)) {
+        hrun_++;
+        return;
+    }
+    if (hrun_ > 0 && hrun_ <= p_.comb_run_max)
+        for (int k = 0; k < hrun_; k++) hot.push_back((hrun0_ + static_cast<uint64_t>(k)) * hbin_n_);
+    hrun_ = 0;
+    if (is_hot) {
+        hrun0_ = b;
+        hrun_ = 1;
+    }
 }
 
 // the event is complete: its width, then it waits in closing_ for the

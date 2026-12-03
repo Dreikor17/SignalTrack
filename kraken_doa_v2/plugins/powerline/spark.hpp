@@ -90,6 +90,29 @@ struct Params {
     double split_sep_max = 0.85;     // ... the two directions' |c0^H c1|^2 below this ...
     double split_together = 0.5;     // ... and both there in this share of its half-second bins (at once)
     double cycle_cv_max = 0.35;  // cycling: 3+ quiet stretches whose on and off times vary less than this (sd / mean)
+    // --- M6: the same place (sources.hpp) ---
+    float src_same_sim = 0.9f;   // two numbered sources this alike in direction: at the same place (two gaps on
+                                 // one pole - the field's arc: two group populations 2.4 ms apart, one direction)
+    // --- M6: the comb (comb.hpp): mains-locked pulsing in the wideband power ---
+    float comb_db = 10;          // a hot 10 us bin: a sample whose power, averaged over the antennas (each over
+                                 // its floor), is this far up (3 dB more with one antenna)
+    double comb_window_s = 3;    // evaluated on the hot bins of the last this long ...
+    double comb_step_s = 0.5;    // ... this often
+    int comb_harm = 10;          // Z^2_m with m harmonics of the mains (its fundamental: one polarity counts too)
+    double comb_df_hz = 0.005;   // the search: line_hz +- lock_search_hz in steps of this (and as wide off the mains)
+    double comb_ratio = 4;       // a pass: Z^2 at the mains at least this many times the largest off the mains ...
+    double comb_z_min = 60;      // ... and at least this, from at least comb_min_n hot bins, not at the range's end
+    int comb_min_n = 30;
+    int comb_acquire = 2;        // heard after this many passes in a row (each within comb_df_max_hz of the last) ...
+    double comb_df_max_hz = 0.02;
+    int comb_lose = 4;           // ... gone after this many failures in a row
+    double comb_narrow_ms = 0.6; // its widest run of active profile bins this narrow: at one instant (a device)
+    double comb_edge_hz = 0.01;  // not a pass: the best this close to the end of the range searched
+    int comb_run_max = 10;       // hot bins in a row beyond this (100 us) are a carrier keying, a clipping hum, a
+                                 // long burst - not sparks - and never reach the comb: a TDMA carrier every 60 ms
+                                 // against the chunks' own floors made a comb at 8 x 16.67 - 73.24 = 60.09 Hz
+    double comb_solid = 0.3;     // its active profile bins more than this share hot: solid - a hum or a carrier
+                                 // clipping at the peaks, not sparks (an arc at 50 ft: <= 5 %) - not a pass
 };
 
 struct Spark {
@@ -145,6 +168,9 @@ public:
         float share = 0;   // 'C' / 'c': the share of central spectrum bins that rose at its start
     };
     std::vector<Hold> marks;
+    // M6, for the comb: the first sample of every hot 10 us bin since the
+    // caller last cleared it (held samples never count)
+    std::vector<uint64_t> hot;
 
 private:
     void chunk(std::vector<Spark>& out);
@@ -180,6 +206,13 @@ private:
     std::deque<Spark> closing_;
     std::vector<Spark> cur_, pending_;
     cf ring_[MAXM][RING] = {};
+    // the comb's 10 us bin being looked at: its index and strongest sample;
+    // the run of hot bins it may extend (handed out once it ends short)
+    uint64_t hbin_ = UINT64_MAX, hbin_n_ = 24;
+    float hmax_ = 0, hot_thr_ = 10;
+    uint64_t hrun0_ = 0;
+    int hrun_ = 0;
+    void hot_bin(uint64_t b, bool hot);
 };
 
 struct Group {

@@ -16,6 +16,10 @@
 // HALVES of the cycle it fires in (both polarities or one); and, after a
 // retune, a source with the signature of one heard at another frequency
 // (a hint - by timing alone, a direction doesn't carry across frequencies).
+// M6: SAME PLACE - a numbered source from the direction of an earlier-
+// numbered one (the field recordings' pole: two group populations 2.4 ms
+// apart in the half-cycle, one direction, mostly firing in the same
+// half-cycles - two gaps on one piece of hardware).
 #pragma once
 
 #include "spark.hpp"
@@ -78,6 +82,7 @@ struct Source {
     std::vector<std::pair<double, double>> offs;   // its quiet stretches: (last group before, first group after)
     std::string cycling;   // "on ~12 s, off ~10 s" once regular, else ""
     std::string like;      // "#1 at 325.000 MHz": the signature of a source heard at another frequency
+    int same_as = 0;       // M6: the earlier-numbered source at the same place (its direction), 0 = none
 };
 
 // a numbered source's signature, kept over a retune
@@ -134,6 +139,7 @@ private:
     void stage9(Source& s, double now, std::vector<std::string>& events);
     bool split(size_t i, double now, std::vector<std::string>& events);
     void match(Source& s, std::vector<std::string>& events);
+    void same_place(std::vector<std::string>& events);
     Params p_;
     std::deque<Source> src_;
     std::deque<GroupInfo> pool_;

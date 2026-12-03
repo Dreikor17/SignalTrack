@@ -47,19 +47,29 @@ test; this file is the map.
   driving isn't), CYCLING (3+ quiet stretches with regular on / off times),
   and after a retune a SIGNATURE match against the sources numbered at other
   frequencies (sparks a group +-1, span x 0.6-1.67, halves - a hint in the
-  Flags, never the same number)
+  Flags, never the same number); M6: SAME PLACE (a numbered source with an
+  earlier-numbered one's direction, >= 0.9: a flag and an event)
+- `comb.cpp` (M6): mains-locked pulsing in the wideband power - hot 10 us
+  bins (the antennas' mean power over their floors >= 10 dB; runs of more
+  than 10 dropped: carriers, hum, long bursts) from the detector, every
+  0.5 s on the last 3 s: Z^2_10 at the mains FUNDAMENTAL's harmonics over
+  59.90-60.10 Hz against the same over four off-mains bands (>= 4 x, chance
+  measured: hot bins come in bursts; not within 10 mHz of the range's end);
+  folded over one cycle: halves, the widest active run - ARC-LIKE, or
+  DEVICE-LIKE (<= 0.6 ms: at one instant); > 30 % hot = SOLID, not a pass.
+  Facts / events / Status only - no source, no bearing from it
 - `decoder.cpp` (stage 8 + UI): every group of a numbered, placed source a
   talker packet `srcN` with its OWN covariance (`t.m`, `t.cov`: its sparks'
   unclipped samples of every antenna) + `valid()` (no span); the table
   (Source, State, Groups/s, Sparks/group, Span ms, Phase ms, Jitter us,
   Level dB, Duty, Halves, Flags; key = the talker id), up to 4 one-cycle
   plots (marker = the talker), facts (Mode, Floor, Status, Sparks, Groups,
-  Recurring groups, Mains, Sources, Rejected, Clipping, Calibration holds,
-  Load), events. Options: Spark threshold, Mains 60 / 50, Single-spark
+  Recurring groups, Mains, Mains pulsing, Sources, Rejected, Clipping,
+  Calibration holds, Load), events. Options: Spark threshold, Mains 60 / 50, Single-spark
   sources, Confirm after, Keep quiet sources, FOCUS (run-time choices: one
   source only to the DoA - the VFO's own bearing and the heat map follow it;
   a split source's talker is forgotten so its bearing restarts).
-  `POWERLINE_DUMP=<file>`: S / G / H / L / T lines for the tools
+  `POWERLINE_DUMP=<file>`: S / G / H / L / T / P (comb) lines for the tools
 - Host behaviour that shaped it (2026-12-01, from the code): at 2.4 MHz a
   `valid(start, end)` span needs 2 whole 16-sample chunks of the covariance
   ring (a 3-sample spark can't be one); own-covariance packets feed both the
@@ -82,7 +92,9 @@ test; this file is the map.
   end in the stock image (debug playback, WebSocket + the AI assistant's
   `get_bearings`): per-source talkers in the DF panel, the VFO's own
   Digital-squelch bearing from one source's sparks, nothing to the DoA
-  during calibration noise. Not yet: real recordings, a KrakenSDR, Windows
+  during calibration noise. M6 (2026-12-03): four field recordings
+  (2026-12-02, 325 MHz, no array: the antennas on a truck) replayed - README
+  "M6". Not yet: the array in the field
 - Plan / research (outside the repository): the M0-M6 build plan and the
   research report it rests on; M6 = a field recording at poles a Radar
   Engineers M330 confirmed, beside it
