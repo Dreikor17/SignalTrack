@@ -15,11 +15,16 @@
 //   M4: stage 8 - every numbered source a talker: each of its groups
 //   a packet carrying its own covariance (its unclipped spark samples of every
 //   antenna), and valid() for the Digital squelch. Every antenna (process_multi)
-//   M5 (this): stage 9 (sources.cpp) + the Focus option. Every antenna
-// in coherent mode with DoA on, antenna 0 otherwise. POWERLINE_DUMP=<file>:
-// every event, group, hold, lock evaluation and source as text lines
-// (tools/powerline_score.py reads them).
+//   M5: stage 9 (sources.cpp) + the Focus option.
+//   M6 (the field recordings of 2026-12-02): the comb (comb.cpp) - mains-
+//   locked pulsing in the wideband power, heard where single sparks can't be
+//   counted; SAME PLACE (sources.cpp) - a numbered source from the direction
+//   of an earlier-numbered one (two gaps on one pole).
+// Every antenna in coherent mode with DoA on, antenna 0 otherwise.
+// POWERLINE_DUMP=<file>: every event, group, hold, lock and comb evaluation
+// and source as text lines (tools/powerline_score.py reads them).
 
+#include "comb.hpp"
 #include "kraken_plugin.hpp"
 #include "lock.hpp"
 #include "sources.hpp"
@@ -58,7 +63,8 @@ public:
                              " | G,first,last,n,nclip,peak_db,rank1,recur,cand,instep,source"
                              " | T,sample,key,num,state,rate,n_med,span_ms,centre,jitter_us,occupancy,level,duty,persist,structure,tight,halves,mixed,mixed_flag,cycling,why"
                              " | H,from,to,why (g guard, c calibration, b burst chunk),share"
-                             " | L,sample,f,z,p_corr,p_a,p_b,n,pass,locked,jump_ms,edge,leap,held\n");
+                             " | L,sample,f,z,p_corr,p_a,p_b,n,pass,locked,jump_ms,edge,leap,held"
+                             " | P,sample,f,z,z_null,ratio,n,pass,present,edge,halves,width_ms,narrow,held,low,duty,solid\n");
         }
     }
     ~PowerlineDecoder() override {
@@ -92,6 +98,7 @@ public:
                 par_.line_hz = hz;
                 rec_.configure(par_);
                 lock_.configure(par_);
+                comb_.configure(rate_, par_);
             }
         } else if (key == "single") {
             par_.single = value == "1";
@@ -121,6 +128,7 @@ private:
         rec_.configure(par_);
         lock_.configure(par_);
         src_.configure(par_);
+        comb_.configure(rate_, par_);
         epoch_seen_ = lock_.epoch();
         for (auto& k : rows_) host.table_remove(k);
         rows_.clear();
@@ -134,7 +142,7 @@ private:
         last_ = pl::LockReport{};
         next_facts_ = static_cast<uint64_t>(rate_);
         host.fact("Mode", m >= 2 ? fmt("%d antennas", m) : "antenna 0 only - bearings need coherent mode with DoA on");
-        host.fact("Version", "M5: sources with their own bearings, the consistency checks (mixed, cycling, halves, signatures), Focus - the field work (M6) is next");
+        host.fact("Version", "M6 (field work): the mains-pulsing comb, the same-place flag; M5: sources with their own bearings, the consistency checks, Focus");
         if (again) host.event(fmt("Starting afresh with %d antenna%s (held %.0f s)", m, m == 1 ? "" : "s", par_.reset_guard_s), 5);
         started_ = true;
     }
@@ -152,6 +160,8 @@ private:
             grp_.add(s, groups_);
         }
         sparks_.clear();
+        for (uint64_t p : det_.hot) comb_.add(p);
+        det_.hot.clear();
         grp_.flush(det_.done(), groups_);
         for (auto& g : groups_) groups(g);
         groups_.clear();
@@ -178,6 +188,24 @@ private:
                 host.event(fmt("Mains phase jumped %.2f ms (samples lost?): set right", r.jump_ms), 30);
                 src_.jumped(r.t - par_.lock_step_s - 0.1);   // the groups since were placed wrongly
             }
+        }
+        // the comb: every comb_step_s on the hot bins of the last comb_window_s
+        pl::CombReport cr;
+        if (comb_.step(static_cast<double>(det_.done()) / rate_, det_.held(), cr)) {
+            if (dump_)
+                std::fprintf(dump_, "P,%llu,%.5f,%.1f,%.1f,%.2f,%.0f,%d,%d,%d,%d,%.2f,%d,%d,%.3f,%.3f,%d\n",
+                             static_cast<unsigned long long>(det_.done()), cr.f, cr.z, cr.z_null, cr.ratio, cr.n, cr.pass ? 1 : 0,
+                             cr.present ? 1 : 0, cr.edge ? 1 : 0, cr.halves, cr.width_ms, cr.narrow ? 1 : 0, cr.held ? 1 : 0, cr.low,
+                             cr.duty, cr.solid ? 1 : 0);
+            if (cr.pass) comb_shape_ = cr;
+            if (cr.acquired) {
+                host.event(comb_text(comb_shape_, true), 30);
+                comb_narrow_ = comb_shape_.narrow;
+            } else if (cr.present && cr.pass && cr.narrow != comb_narrow_) {
+                comb_narrow_ = cr.narrow;   // its shape changed
+                host.event(comb_text(cr, true), 30);
+            }
+            if (cr.lost) host.event("Mains-locked pulsing gone", 30);
         }
         if (lock_.epoch() != epoch_seen_) {
             // a new phase reference: the sources are placed in it again
@@ -293,6 +321,7 @@ private:
             if (s.mixed_flag) add("MIXED: more than one direction");
             if (!s.cycling.empty()) add("cycles " + s.cycling + " (thermostat / doorbell / timer?)");
             if (!s.like.empty()) add("signature of " + s.like);
+            if (s.same_as > 0) add(fmt("same place as #%d", s.same_as));
             if (focus_ == s.num) add("in focus");
             host.table_row(key, {fmt("#%d", s.num), s.state == pl::Sources::QUIET ? "quiet" : "active", fmt("%.0f", s.rate),
                                  fmt("%.1f", s.n_med), fmt("%.2f", s.span_ms), s.anchored && ref ? fmt("%.2f", ph * half_ms) : "-",
@@ -365,7 +394,13 @@ private:
         host.fact("Noise floor", fmt("%.1f dBFS", det_.floor_dbfs()));
         host.fact("Status", det_.calibrating() ? "holding: calibration noise"
                             : det_.held()      ? "holding (after a retune or a calibration)"
-                                               : "listening");
+                            : comb_.present() && !lock_.locked()
+                                ? "listening - mains-locked pulsing heard, its sparks too weak yet to count one by one"
+                                : "listening");
+        host.fact("Mains pulsing", comb_.present() ? comb_text(comb_shape_, false)
+                                   : comb_.last().held || !(comb_.last().n > 0)
+                                       ? "not heard"
+                                       : fmt("not heard (score %.1f x chance)", comb_.last().ratio));
         host.fact("Sparks", fmt("%.0f / s (%.0f candidate events / s)", per(s.sparks, prev_.sparks), per(s.events, prev_.events)));
         host.fact("Groups", fmt("%.0f / s with 2+ sparks, %.0f / s single", (g2_ - pg2_) / secs, (g1_ - pg1_) / secs));
         host.fact("Recurring groups", fmt("%.0f / s (%.0f / s in step with the mains)", (cand_ - pcand_) / secs,
@@ -401,6 +436,9 @@ private:
     pl::Recurrence rec_;
     pl::MainsLock lock_;
     pl::Sources src_;
+    pl::Comb comb_;
+    pl::CombReport comb_shape_;   // the comb's last pass (its frequency, shape)
+    bool comb_narrow_ = false;
     int epoch_seen_ = 0;
     std::vector<std::string> rows_;
     int plots_ = 0;
@@ -420,6 +458,19 @@ private:
     int focus_ = 0;              // 0 = all sources report, N = Source N only
     std::vector<std::pair<std::string, std::string>> choices_;
     uint64_t packets_ = 0, ppackets_ = 0;
+
+    // the comb in words: arc-like (spread over milliseconds near the voltage
+    // peaks) or device-like (at one instant every time)
+    std::string comb_text(const pl::CombReport& c, bool event) const {
+        const std::string where = c.halves == 2 ? "both halves of the cycle" : "one half of the cycle";
+        if (c.narrow)
+            return fmt("%sat one instant (%.1f ms) in %s, %.3f Hz, %.0f x chance: a dimmer, rectifier or power supply is more "
+                       "likely than arcing", event ? "Mains-locked pulsing " : "device-like: ", c.width_ms, where.c_str(), c.f,
+                       c.ratio);
+        return fmt("%sspread over %.1f ms in %s, %.3f Hz, %.0f x chance%s", event ? "Mains-locked pulsing like arcing: " : "arc-like: ",
+                   c.width_ms, where.c_str(), c.f, c.ratio,
+                   event && !lock_.locked() ? " - its sparks too weak yet to count: no source or bearing from it yet" : "");
+    }
 
     void report(const pl::Source& s, const pl::Group& g) {
         kp::Talker t;
@@ -446,7 +497,8 @@ KRAKEN_PLUGIN(PowerlineDecoder,
                .name = "Power-line noise (arcing)",
                .category = "RFI",
                .description = "Arcing on power-line hardware (gap discharge): spark groups locked to the mains. "
-                              "Lock the VFO on the band (e.g. 325 MHz). M5: every source its own bearing in the DF panel, mixed / cycling flags, Focus.",
+                              "Lock the VFO on the band (e.g. 325 MHz). Every source its own bearing in the DF panel, mixed / cycling flags, Focus; "
+                              "M6: mains-locked pulsing heard before single sparks can be counted.",
                .version = "0.5",
                .sample_rate = 2400000,
                .min_vfo_rate = 2400000,
