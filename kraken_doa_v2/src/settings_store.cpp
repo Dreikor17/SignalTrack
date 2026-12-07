@@ -116,6 +116,9 @@ bool write_file_atomic(const char* path, const std::string& data) {
         {"fft_size",                 "FFT_SIZE:",                 VType::NUMBER, "16384"},
         // 🎨 Bearing spectrum: the spectrum coloured by direction (bin_doa.hpp)
         {"bin_doa",                  "BIN_DOA:",                  VType::BOOL,   "0"},
+        // CW demod: the BFO pitch and the audio filter's width (Hz, every CW VFO)
+        {"cw_pitch",                 "CW_PITCH:",                 VType::NUMBER, "700"},
+        {"cw_width",                 "CW_WIDTH:",                 VType::NUMBER, "500"},
         // Signal ID: every signal labelled with its type (sigclass_service.hpp)
         {"sigclass",                 "SIGCLASS:",                 VType::BOOL,   "0"},
         // Decimator (VFO) setup - one composite value because the set is
@@ -158,6 +161,12 @@ bool write_file_atomic(const char* path, const std::string& data) {
         // half-width of the grid (km)
         {"rdf_enabled",              "RDF:",                      VType::BOOL,   "1"},
         {"rdf_range_km",             "RDF_RANGE_KM:",             VType::NUMBER, "10"},
+        // Bearing history (bearing_history.sqlite): recording on, its size limit (MB)
+        {"brg_hist_enabled",         "BRG_HIST:",                 VType::BOOL,   "1"},
+        {"brg_hist_mb",              "BRG_HIST_MB:",              VType::NUMBER, "500"},
+        // its archives (bearing_archive/): their size limit (MB, 0 = off) and age limit (days recorded, 0 = none)
+        {"brg_arch_mb",              "BRG_ARCH_MB:",              VType::NUMBER, "1000"},
+        {"brg_arch_days",            "BRG_ARCH_DAYS:",            VType::NUMBER, "0"},
         // 📻 Saved-frequency scan (sf_scanner.hpp): squelch (dB over the
         // noise floor), dwell per band, delay after a transmission, longest
         // stay on one frequency (0 = no limit) - ms. What it scans is kept
@@ -235,6 +244,7 @@ bool write_file_atomic(const char* path, const std::string& data) {
         {"recorder_audio_skip",      "RECORDER_AUDIO_SKIP:",      VType::BOOL,   "0"},
         {"recorder_audio_vfos",      "RECORDER_AUDIO_VFOS:",      VType::STRING, "all"},
         {"recorder_location",        "RECORDER_LOCATION:",        VType::BOOL,   "1"},
+        {"recorder_antennas",        "RECORDER_ANTENNAS:",        VType::STRING, "all"},
         // DoA recording (config only — recording is never auto-started;
         // the target filename is transient and not persisted)
         {"log_interval_sec",         "LOG_INTERVAL:",             VType::NUMBER, "1"},

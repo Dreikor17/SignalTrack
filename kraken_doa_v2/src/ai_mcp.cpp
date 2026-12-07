@@ -35,9 +35,11 @@
 #include "control_handler.hpp"
 #include "power.hpp"
 #include "updater.hpp"
+#include "submit.hpp"
 #include "decimator_manager.hpp"
 #include "decoder_log.hpp"
 #include "decoder_log_names.hpp"
+#include "decoder_secrets.hpp"
 #include "digital/dig_plugin.hpp"
 #include "digital/digital_decoder.hpp"
 #include "doa_logger.hpp"
@@ -331,7 +333,7 @@ struct Brg { double peak = NAN, conf = 0; long frames = 0; };
 std::vector<std::pair<int, Brg>> vfo_bearings(Json* status_out = nullptr) {
     std::vector<std::pair<int, Brg>> out;
     Json j;
-    if (!geo::json_parse(rdfmap::status_message(true), &j)) return out;
+    if (!geo::json_parse(rdfmap::status_message(true, true), &j)) return out;   // (no private talker labels)
     const Json* r = j.get("rdf");
     if (!r) return out;
     if (const Json* vs = r->get("vfos"); vs && vs->type == Json::ARR)
@@ -398,7 +400,8 @@ bool decoder_status(int vfo, size_t events, bool tables, Json* out) {
     if (!inst) return false;
     auto dd = inst->getDigital();
     if (!dd) return false;
-    return geo::json_parse(dd->status_json(0, events, tables), out);
+    // (without the private output the user didn't allow to be kept - kp::Host::private_scope)
+    return geo::json_parse(dd->status_json(0, events, tables, true), out);
 }
 
 // the facts of the plugin that leads (fixed, or what Auto detect found) as
@@ -771,7 +774,7 @@ void t_get_map_points(const Json& a, Reply r) {
         auto dd = inst->getDigital();
         if (!dd) continue;
         std::string items, keys;
-        dd->report().map_json(inst->id, 0, items, keys);
+        dd->report().map_json(inst->id, 0, items, keys, true);   // (no private points)
         Json arr;
         if (items.empty() || !geo::json_parse("[" + items + "]", &arr)) continue;
         for (const auto& p : arr.a) {
@@ -1118,7 +1121,7 @@ void t_wait_for(const Json& a, Reply r) {
                 auto dd = inst ? inst->getDigital() : nullptr;
                 if (!dd || dd->last_event_seq() <= seq) continue;
                 Json st;
-                if (!geo::json_parse(dd->status_json(seq, 50), &st)) continue;
+                if (!geo::json_parse(dd->status_json(seq, 50, false, true), &st)) continue;
                 const Json* ev = st.get("events");
                 if (!ev || ev->type != Json::ARR) continue;
                 for (const auto& e : ev->a) {
@@ -1181,7 +1184,14 @@ std::string readonly_refusal() {
 }
 
 std::string cmd(const std::string& c) {
-    std::cout << "AI assistant: " << c.substr(0, 200) << std::endl;
+    // a decoder's secret entries (private-channel keys): the user's own, entered on
+    // the page only - refused before anything of the command is printed
+    // (decoder_secrets.hpp)
+    if (decsecret::touches_secret(c)) {
+        std::cout << "AI assistant: " << decsecret::log_form(c) << " (refused: a secret option)" << std::endl;
+        return decsecret::AI_REFUSAL;
+    }
+    std::cout << "AI assistant: " << decsecret::ai_log_form(c) << std::endl;
     // ⏻ / ↻ restart, reboot, shut down: the user's buttons only (power.cpp
     // refuses every caller but a page's socket too - this says it to the model)
     if (power::is_command(c))
@@ -1191,6 +1201,11 @@ std::string cmd(const std::string& c) {
     if (updater::is_command(c))
         return "Refused: checking for and installing software updates is only for the user (Setup Settings -> Update) "
                "- the assistant may not do it";
+    // Send IQ to KrakenRF: recordings leave the receiver only on the user's own
+    // button (submit.cpp refuses every other caller too)
+    if (submit::is_command(c))
+        return "Refused: sending IQ recordings to KrakenRF is only for the user (the Recorder's Send IQ button) - the "
+               "assistant may not do it";
     return ControlHandler::apply_command(c);
 }
 
@@ -1317,7 +1332,8 @@ std::string apply_vfo_args(int id, const Json& a, bool skip_freq, std::vector<st
     if (has(a, "demod")) {
         std::string d = str_arg(a, "demod");
         for (auto& c : d) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        if (d != "NBFM" && d != "WBFM" && d != "AM" && d != "DIGITAL") return "demod must be NBFM, WBFM, AM or DIGITAL";
+        if (d != "NBFM" && d != "WBFM" && d != "AM" && d != "DIGITAL" && d != "USB" && d != "LSB" && d != "CW")
+            return "demod must be NBFM, WBFM, AM, USB, LSB, CW or DIGITAL";
         if (!(e = cmd("SET_DECIMATOR_DEMOD:" + std::to_string(id) + ":" + d)).empty()) return e;
     }
     if (has(a, "squelch_method")) {
@@ -1423,7 +1439,7 @@ void t_add_vfo(const Json& a, Reply r) {
         const std::string d = lower(str_arg(a, "demod", "NBFM"));
         Json bw;
         bw.type = Json::NUM;
-        bw.n = d == "wbfm" ? 200000 : d == "am" ? 10000 : 12500;
+        bw.n = d == "wbfm" ? 200000 : d == "am" ? 10000 : d == "usb" || d == "lsb" ? 6000 : d == "cw" ? 2000 : 12500;
         args.o.push_back({"bandwidth_hz", bw});
     }
     std::string e = move_vfo(id, hz);
@@ -1452,6 +1468,10 @@ void t_set_option(const Json& a, Reply r) {
     if (!find_vfo(id, &v)) return r("No VFO D" + std::to_string(id), true);
     std::string key = str_arg(a, "key");
     if (key.empty() || key.find(':') != std::string::npos) return r("key needed (an option of the VFO's decoder)", true);
+    // a secret option (private-channel keys): never through the assistant - and the
+    // reply doesn't repeat the value
+    if (const size_t dot = key.find('.'); dot != std::string::npos && dig::is_secret_option(key.substr(0, dot), key.substr(dot + 1)))
+        return r(decsecret::AI_REFUSAL, true);
     if (key.find('.') == std::string::npos && key != "verbose" && key != "log" && key != "pos_s" && key != "map") {
         std::string p = v.d.digital_plugin;
         if (p.empty()) {
@@ -1459,6 +1479,7 @@ void t_set_option(const Json& a, Reply r) {
             if (decoder_status(id, 0, false, &st)) p = st.str("detected");
         }
         if (p.empty()) return r("The VFO's decoder isn't known yet - give the key as <plugin>.<key>", true);
+        if (dig::is_secret_option(p, key)) return r(decsecret::AI_REFUSAL, true);
         key = p + "." + key;
     }
     const std::string val = str_arg(a, "value");
@@ -1739,14 +1760,14 @@ std::vector<Tool>& tools() {
         {"add_vfo", "Add a VFO",
          "Adds a VFO at freq_hz (inside the band shown) with an optional bandwidth, demod (NBFM | WBFM | AM | DIGITAL) "
          "and decoder (a plugin id from list_decoders, 'auto' or 'off'); listen = play its audio. Returns its number.",
-         OBJ(NUMP("freq_hz", "Hz") "," NUMP("bandwidth_hz", "Hz, any whole Hz 1000 - 2400000") "," STRP("demod", "NBFM | WBFM | AM | DIGITAL")
+         OBJ(NUMP("freq_hz", "Hz") "," NUMP("bandwidth_hz", "Hz, any whole Hz 1000 - 2400000") "," STRP("demod", "NBFM | WBFM | AM | USB | LSB | CW | DIGITAL")
                  "," STRP("decoder", "plugin id | auto | off") "," BOOLP("listen", "hear it") "," BOOLP("transcribe", "Voice to Text"),
              REQ("\"freq_hz\"")),
          true, false, t_add_vfo},
         {"set_vfo", "Change a VFO",
          "Changes a VFO: frequency, bandwidth, demod, decoder (plugin id | auto | off), squelch (on/off, squelch_db "
          "above the floor, squelch_method FFT | DIGITAL - Digital opens on decoded frames), listen, transcribe.",
-         OBJ(INTP("vfo", "VFO number") "," NUMP("freq_hz", "Hz") "," NUMP("bandwidth_hz", "Hz, any whole Hz 1000 - 2400000") "," STRP("demod", "NBFM | WBFM | AM | DIGITAL")
+         OBJ(INTP("vfo", "VFO number") "," NUMP("freq_hz", "Hz") "," NUMP("bandwidth_hz", "Hz, any whole Hz 1000 - 2400000") "," STRP("demod", "NBFM | WBFM | AM | USB | LSB | CW | DIGITAL")
                  "," STRP("decoder", "plugin id | auto | off") "," BOOLP("squelch", "on / off") "," NUMP("squelch_db", "dB 0-80")
                  "," STRP("squelch_method", "FFT | DIGITAL") "," BOOLP("listen", "hear it") "," BOOLP("transcribe", "Voice to Text"),
              REQ("\"vfo\"")),
@@ -1769,7 +1790,7 @@ std::vector<Tool>& tools() {
         {"save_frequency", "Save a frequency",
          "Adds an entry to the user's Saved Frequencies (sidebar): name, frequency, optional demod, bandwidth, decoder, "
          "tone, notes, category (an existing category's name).",
-         OBJ(STRP("name", "name") "," NUMP("freq_hz", "Hz") "," STRP("demod", "NBFM | WBFM | AM | DIGITAL") "," NUMP("bandwidth_hz", "Hz")
+         OBJ(STRP("name", "name") "," NUMP("freq_hz", "Hz") "," STRP("demod", "NBFM | WBFM | AM | USB | LSB | CW | DIGITAL") "," NUMP("bandwidth_hz", "Hz")
                  "," STRP("decoder", "plugin id | auto") "," STRP("tone", "CTCSS / DCS / NAC") "," STRP("notes", "notes")
                  "," STRP("category", "category name"),
              REQ("\"name\",\"freq_hz\"")),
@@ -1847,7 +1868,9 @@ void handle_rpc(const std::shared_ptr<Pending>& p) {
     if (!args || args->type != Json::OBJ) args = &empty_obj;
     for (const auto& t : tools()) {
         if (name != t.name) continue;
-        std::cout << "AI assistant tool: " << name << " " << dump(*args).substr(0, 200) << std::endl;
+        // (set_decoder_option's value is left out: it may be a key the assistant was asked to enter)
+        std::cout << "AI assistant tool: " << name << " "
+                  << (name == "set_decoder_option" ? decsecret::log_form_args(args->str("key")) : dump(*args).substr(0, 200)) << std::endl;
         Reply reply = [p, id](std::string text, bool error) {
             respond(p, "200 OK", "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" +
                                      q(text) + "}],\"isError\":" + (error ? "true" : "false") + "}}");

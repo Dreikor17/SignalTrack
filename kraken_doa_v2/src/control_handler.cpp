@@ -25,9 +25,11 @@
 #include "sf_scanner.hpp"
 #include "trunk_follow.hpp"
 #include "decoder_log.hpp"
+#include "decoder_secrets.hpp"
 #include "rdf_mapper.hpp"
 #include "array_cal.hpp"
 #include "voice2text.hpp"
+#include "bearing_history.hpp"
 #include "networking/data_receiver.hpp"
 #include "networking/web_mapper.hpp"
 #include "networking/websocket_server.hpp"
@@ -42,6 +44,7 @@
 #include "power.hpp"
 #include "updater.hpp"
 #include "antenna_bias.hpp"
+#include "submit.hpp"
 #include "cert_status.hpp"
 #include "gps_bridge.hpp"   // Changed in the Dreikor17 fork: the Windows GPS bridge
 #include <string>
@@ -338,6 +341,12 @@ static bool is_query_command(string_view msg) {
            msg.starts_with("LOG_DELETE:") ||   // delete acks via its own list broadcast
            msg.starts_with("AI_") ||           // AI assistant: results come as ai_event / ai_state
            msg.starts_with("PLUGIN") ||        // plugins: own broadcasts
+           // bearing history: a deletion / an export answer with {"brg_hist":...};
+           // BRG_HIST_SEL: (a command of the first bearing-history pages) is ignored
+           msg.starts_with("BRG_HIST_SEL:") || msg.starts_with("BRG_HIST_DELETE:") ||
+           msg.starts_with("BRG_HIST_EXPORT") ||
+           // the archives' list / deletion / export: {"brg_arch":..} and the status' arch.last
+           msg == "BRG_ARCH_LIST" || msg.starts_with("BRG_ARCH_DELETE:") || msg.starts_with("BRG_ARCH_EXPORT:") ||
            msg.starts_with("SF_") ||           // 📻 saved frequencies + map markers: {"savedfreq":...} broadcasts
            msg.starts_with("SFSCAN_") ||       // 📻 saved-frequency scan: {"sfscan":...} broadcasts (saves its settings itself)
            msg.starts_with("TRUNK_") ||        // trunk following: {"trunk":...} broadcasts (saves its settings itself)
@@ -374,6 +383,7 @@ static bool is_replayed_command(string_view msg) {
         "BEAMFORMING_MODE:", "MANUAL_STEERING:", "STEERING_ANGLE:",
         "MVDR_DIAGONAL_LOADING:",
         "BIN_DOA:",   // 🎨 bearing spectrum
+        "CW_PITCH:", "CW_WIDTH:",   // the CW demod's BFO pitch and filter
         "SIGCLASS:",  // Signal ID (the pages draw the {"sigclass"} state)
         "STATION_ID:", "STATION_COLOR:", "LOCATION_SOURCE:", "STATIC_LOCATION:",
         "LOG_INTERVAL:", "LOG_FORMAT:",
@@ -624,6 +634,10 @@ vector<string> ControlHandler::get_connect_sync_messages() {
     out.push_back(updater::state_message());
     // the antenna bias tees as heimdall reports them (also in every system_status)
     out.push_back(antbias::state_message());
+    // Send IQ to KrakenRF: a recording / upload in progress, or the last result
+    out.push_back(submit::state_message());
+    // the decoders' secret entries: their labels and Keep only
+    out.push_back(decsecret::state_message());
     // Signal ID: its state and the signals identified so far
     out.push_back(sigsvc::state_json());
     std::lock_guard<std::mutex> lock(sync_store_mutex);
@@ -1111,7 +1125,7 @@ static void broadcast_recording_status() {
 static std::string build_log_list_json() {
     // For the file currently being recorded, report the live logical size (same
     // as the status panel) instead of the lagging on-disk main-file size.
-    bool running = doa_logger.isRunning();
+    bool running = doa_logger.isBusy();
     std::string active = running ? doa_logger.activeFilename() : std::string();
     uint64_t active_bytes = running ? doa_logger.fileBytes() : 0;
 
@@ -1445,6 +1459,12 @@ void ControlHandler::handle_message_impl(string_view message) {
         } else if (mode_str == "AM" || mode_str == "am") {
             new_mode = DemodulatorMode::AM;
             suggested_bandwidth_index = find_bandwidth_index(40);   // 60 kHz
+        } else if (mode_str == "USB" || mode_str == "usb" || mode_str == "LSB" || mode_str == "lsb") {
+            new_mode = DecimatorManager::stringToDemodMode(mode_str);
+            suggested_bandwidth_index = find_bandwidth_index(400);  // 6 kHz
+        } else if (mode_str == "CW" || mode_str == "cw") {
+            new_mode = DemodulatorMode::CW;
+            suggested_bandwidth_index = find_bandwidth_index(1200); // 2 kHz (none in the legacy list: kept)
         } else {
             new_mode = DemodulatorMode::WBFM;  // Default to WBFM
             suggested_bandwidth_index = find_bandwidth_index(10);   // 240 kHz
@@ -1485,6 +1505,9 @@ void ControlHandler::handle_message_impl(string_view message) {
             case DemodulatorMode::WBFM: mode_name = "WBFM"; break;
             case DemodulatorMode::NBFM: mode_name = "NBFM"; break;
             case DemodulatorMode::AM:   mode_name = "AM"; break;
+            case DemodulatorMode::USB:  mode_name = "USB"; break;
+            case DemodulatorMode::LSB:  mode_name = "LSB"; break;
+            case DemodulatorMode::CW:   mode_name = "CW"; break;
             default: mode_name = "WBFM"; break;
         }
 
@@ -2543,6 +2566,69 @@ void ControlHandler::handle_message_impl(string_view message) {
     else if (message == "GET_RDF") {
         rdfmap::request_full();   // a page opening the map: every VFO's heat map next push
     }
+    // Bearing history = the DoA recording (bearing_history.hpp): recording
+    // on / off, its size limit (both persisted), deleting a frequency's
+    // history, exporting a span to a file (the delete / export answer with
+    // the {"brg_hist":..} status push)
+    else if (message.starts_with("BRG_HIST:")) {
+        const bool on = parse_int(message, 9) != 0;
+        // a DoA Recording session's rows are the store's: off would leave it
+        // running with nothing going into its file
+        if (!on && doa_logger.isRunning()) throw CommandRejected("a DoA Recording runs (LOG_START): stop it first");
+        bhist::set_enabled(on);
+        g_applied_cmd = string("BRG_HIST:") + (on ? "1" : "0");
+    }
+    else if (message.starts_with("BRG_HIST_MB:")) {
+        const double mb = std::stod(string(message.substr(12)));
+        const double cur = bhist::max_mb();
+        if (!bhist::set_max_mb(mb)) throw CommandRejected("size limit must be 20-100000 MB");
+        // a change from a page / the assistant (not the startup replay): what the
+        // new limit deletes (archives off) waits the deletion grace
+        if (!g_replaying_settings.load() && mb != cur) bhist::limit_changed_from_page();
+        set_applied("BRG_HIST_MB:", mb, 0);
+    }
+    // the archives (bearing_archive.hpp): their size limit (0 = off), their age
+    // limit in days recorded (0 = none) - both persisted; a lowered limit deletes
+    // 10 min after the last change (the status' arch.grace)
+    else if (message.starts_with("BRG_ARCH_MB:")) {
+        const double mb = std::stod(string(message.substr(12)));
+        if (!bhist::set_arch_mb(mb, !g_replaying_settings.load())) throw CommandRejected("archive limit must be 0 (off) or 20-1000000 MB");
+        set_applied("BRG_ARCH_MB:", mb, 0);
+    }
+    else if (message.starts_with("BRG_ARCH_DAYS:")) {
+        const int d = std::stoi(string(message.substr(14)));
+        if (!bhist::set_arch_days(d, !g_replaying_settings.load())) throw CommandRejected("archive days must be 0 (no limit) or 1-36500");
+        g_applied_cmd = "BRG_ARCH_DAYS:" + std::to_string(d);
+    }
+    else if (message == "BRG_ARCH_LIST") {
+        // rescanned (a file restored or removed by hand is listed as it is now), then sent to
+        // every page by the 200 ms timer
+        if (!bhist::arch_list_request()) broadcast(bhist::arch_list_message());
+    }
+    else if (message.starts_with("BRG_ARCH_DELETE:") || message.starts_with("BRG_ARCH_EXPORT:")) {
+        bhist::arch_command(string(message));   // (the answer: the status' arch.last)
+    }
+    else if (message.starts_with("BRG_HIST_SEL:")) {
+        // the first bearing-history pages' regions that fed a VFO's heat map are gone (the history
+        // graph is the timeline now): a page from before sends it - nothing
+        // to do, nothing to say
+    }
+    else if (message.starts_with("BRG_HIST_EXPORT:")) {
+        // BRG_HIST_EXPORT:<t0>:<t1>:<track|-1>:<csv|sqlite>:<name> -> doa_recordings/<name>
+        // (a refusal is also the status' export: {"state":"error","err":..})
+        string err;
+        if (!bhist::export_command(string(message.substr(16)), &err)) throw CommandRejected(err);
+    }
+    else if (message == "BRG_HIST_EXPORT_CANCEL") {
+        bhist::export_cancel();
+    }
+    else if (message.starts_with("BRG_HIST_DELETE:")) {
+        if (playback::active()) throw CommandRejected("not while a playback runs");
+        bhist::delete_history(std::stoi(string(message.substr(16))));
+    }
+    else if (message == "GET_BRG_HIST") {
+        broadcast(bhist::status_message());
+    }
     else if (message == "GET_DECODER_LOG") {
         broadcast(declog::status_message());   // a page opening (Setup Settings → Decoder Logging)
     }
@@ -2720,6 +2806,22 @@ void ControlHandler::handle_message_impl(string_view message) {
     }
     else if (message == "GET_ARRAY_CAL") {
         broadcast(array_cal::status_message());   // a page connecting
+    }
+    else if (message.starts_with("CW_PITCH:") || message.starts_with("CW_WIDTH:")) {
+        // CW demod: the BFO pitch (the carrier heard as this tone) and the
+        // audio filter's width, Hz - for every CW VFO (persisted, replayed);
+        // a CW demodulator rebuilds with its next block
+        const bool pitch = message.starts_with("CW_PITCH:");
+        const string v = string(message.substr(9));
+        char* end = nullptr;
+        const double hz = std::strtod(v.c_str(), &end);
+        if (v.empty() || end == v.c_str() || *end || !std::isfinite(hz))
+            throw CommandRejected(pitch ? "format: CW_PITCH:<Hz 300-1500>" : "format: CW_WIDTH:<Hz 100-2000>");
+        const double c = pitch ? std::clamp(hz, 300.0, 1500.0) : std::clamp(hz, 100.0, 2000.0);
+        const long r = std::lround(c);
+        if (pitch) FMDemodulatorRobust::set_cw(static_cast<float>(r), FMDemodulatorRobust::cw_width());
+        else FMDemodulatorRobust::set_cw(FMDemodulatorRobust::cw_pitch(), static_cast<float>(r));
+        set_applied(pitch ? "CW_PITCH:" : "CW_WIDTH:", static_cast<double>(r), 0);
     }
     else if (message.starts_with("BIN_DOA:")) {
         // 🎨 Bearing spectrum on / off (bin_doa.hpp; persisted, replayed);
@@ -3238,8 +3340,15 @@ void ControlHandler::handle_message_impl(string_view message) {
         send_control_command(server_json.str());
         // Browsers pick up the change from the EDGE_CLIP sync_cmd echo.
     }
-    // --- Local DoA recording ---
+    // --- Local DoA recording (the legacy commands; the rows are the bearing
+    // history's, doa_logger.hpp) ---
     else if (message.starts_with("LOG_START")) {
+        // a session needs the recording on (the store keeps its rows)
+        if (!bhist::enabled() && !doa_logger.filename().empty()) {
+            bhist::set_enabled(true);
+            if (!g_replaying_settings.load()) SettingsStore::record("BRG_HIST:1");
+            broadcast(make_sync_cmd_json("BRG_HIST:1"));
+        }
         bool ok = doa_logger.start();
         broadcast_recording_status();
         broadcast(build_log_list_json());  // new file appears in the list
@@ -3251,7 +3360,14 @@ void ControlHandler::handle_message_impl(string_view message) {
         broadcast(build_log_list_json());  // final size reflected
     }
     else if (message.starts_with("LOG_INTERVAL:")) {
-        double sec = std::clamp(static_cast<double>(parse_float(message, 13)), 0.001, 60.0);  // the logger's clamp
+        // 0 or less: sent live, the fastest rate (the old receiver's clamp:
+        // every frame); from the saved settings (the replay, RESET_SETTINGS)
+        // the 1 s default - the file writes a damaged value out as 0, and the
+        // interval drives the always-on store, not only a session. A live 0 is
+        // saved as applied (0.001), so it stays the fastest after a restart.
+        double sec = static_cast<double>(parse_float(message, 13));
+        if (!(sec > 0)) sec = g_replaying_settings.load() ? 1.0 : 0.001;
+        sec = std::clamp(sec, 0.001, 60.0);  // the logger's clamp
         doa_logger.setIntervalSeconds(sec);
         set_applied("LOG_INTERVAL:", sec, 3);
         cout << "DoA log interval set to " << sec << " s" << endl;
@@ -3270,8 +3386,9 @@ void ControlHandler::handle_message_impl(string_view message) {
     }
     else if (message.starts_with("LOG_DELETE:")) {
         string name = string(message.substr(11));
-        // fs_same_name: on Windows "REC.csv" / "rec.csv." are the active rec.csv too
-        if (doa_logger.isRunning() && fs_same_name(doa_sanitize_filename(name), doa_logger.activeFilename())) {
+        // a session's or a file export's file, while written (fs_same_name: on
+        // Windows "REC.csv" / "rec.csv." are the active rec.csv too)
+        if (bhist::name_busy(name)) {
             cout << "DoA log delete refused (recording in progress): " << name << endl;
         } else {
             bool ok = doa_delete_recording(name);
@@ -3315,6 +3432,26 @@ string ControlHandler::apply_command(string_view message) {
         // refused during a playback there
         if (antbias::is_command(message))
             return antbias::handle_command(message, from_page && !g_replaying_settings.load());
+        // Send IQ to KrakenRF (submit.cpp, docs/dev/send-iq.md): it sends a
+        // recording out of the receiver - a page's own socket only, never the
+        // replay, the AI assistant or a scanner; not persisted, not echoed (the
+        // pages draw {"submit":...}); refused during a playback there
+        if (submit::is_command(message))
+            return submit::handle_command(message, from_page && !g_replaying_settings.load());
+        // A decoder's secret entries (decoder_secrets.cpp, docs/dev/decoder-secrets.md:
+        // private-channel keys): a page's own socket only, never the replay, the AI
+        // assistant, a scanner or a test transmission; not persisted with the settings,
+        // never echoed, never printed past the option and the operation; refused during
+        // a playback there
+        if (decsecret::is_command(message))
+            return decsecret::handle_command(message, from_page && !g_replaying_settings.load());
+        // a secret option set as an ordinary one (DIGITAL_OPT:<vfo>:<plugin>.<key>:<value>
+        // - a value would be echoed, saved per VFO and copied into recordings):
+        // refused, and nothing of the value printed
+        if (decsecret::touches_secret(message)) {
+            cout << "Rejected control message: '" << decsecret::log_form(message) << "' (a secret option: entered on the page only)" << endl;
+            return "a secret option: entered in the decoder's panel only";
+        }
         // HTTPS certificate scope (cert_status.cpp, docs/dev/https-certificate.md):
         // a page's own socket only - the scope decides what the CA can vouch
         // for on every device that installed it. Not in the settings
@@ -3338,7 +3475,7 @@ string ControlHandler::apply_command(string_view message) {
         // while a test transmission plays (told to every page)
         // (an excursion outside the span ends first; a control-channel search refuses the other scanners / a playback)
         if (const char* why = trunk::before_command(message)) {
-            cout << "Rejected control message: '" << string(message.substr(0, 100)) << "' (" << why << ")" << endl;
+            cout << "Rejected control message: '" << decsecret::log_form(message) << "' (" << why << ")" << endl;
             return why;
         }
         if (playback::handle_command(message)) return "";
@@ -3349,7 +3486,7 @@ string ControlHandler::apply_command(string_view message) {
                 if (mhz > 0 && mhz < 100000) f = static_cast<uint64_t>(llround(mhz * 1e6));
             }
             if (const char* why = playback::refuse(message, f)) {
-                cout << "Rejected control message: '" << string(message.substr(0, 100)) << "' (" << why << ")" << endl;
+                cout << "Rejected control message: '" << decsecret::log_form(message) << "' (" << why << ")" << endl;
                 broadcast("{\"playback\":{\"notice\":\"" + json_escape(why) + "\"}}");
                 return why;
             }
@@ -3406,12 +3543,13 @@ string ControlHandler::apply_command(string_view message) {
             broadcast(make_sync_cmd_json(sync_msg));
         }
     } catch (const CommandRejected& e) {
-        cout << "Rejected control message: '" << string(message.substr(0, 100))
+        // (decsecret::log_form: a command with a secret is never printed whole)
+        cout << "Rejected control message: '" << decsecret::log_form(message)
              << "' (" << e.what() << ")" << endl;
         return e.what();
     } catch (const exception& e) {
         cerr << "Ignoring malformed control message: '"
-             << string(message.substr(0, 100)) << "' (" << e.what() << ")" << endl;
+             << decsecret::log_form(message) << "' (" << e.what() << ")" << endl;
         return string("malformed: ") + e.what();
     }
     return "";
@@ -3427,6 +3565,7 @@ void ControlHandler::apply_persisted_settings() {
         g_settings_replayed = true;
         stnident::settings_ready();
         declog::settings_restored();
+        bhist::settings_restored();
         wb_board_settings_restored();
         return;
     }
@@ -3445,4 +3584,5 @@ void ControlHandler::apply_persisted_settings() {
     // the decoder log's retention pass waited for the stored Keep / Then compressed days
     declog::settings_restored();
     wb_board_settings_restored();   // ... and the telemetry logs' (WB_LOG_KEEP / WB_LOG_ZIP)
+    bhist::settings_restored();   // the tuning is known: the bearing history may store
 }

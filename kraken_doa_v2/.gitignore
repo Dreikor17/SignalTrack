@@ -21,6 +21,9 @@ doa_settings.json.tmp
 # Changed in the Dreikor17 fork: the Windows GPS bridge's state and log (src/gps_bridge.cpp)
 gps_bridge_status.txt*
 gps_bridge.log
+# the decoders' secret options' entries (private-channel keys; docs/dev/decoder-secrets.md)
+secrets/
+*[Dd]ecoder_[Ss]ecrets*.[Jj][Ss][Oo][Nn]*
 *.pem
 *.key
 *.crt
@@ -72,6 +75,8 @@ api_token
 plugins/*/build/
 # prebuilt test-signal generators (Windows: plugins/Makefile)
 plugins/*/tools/build/
+# a plugin's own test programs (plugins/m17/tests/run_unit.sh)
+plugins/*/tests/build/
 plugins/sdk/build/
 # AI Signal Lab: per-receiver config and session data (captures, analyses)
 ai/ai_config.json
@@ -121,6 +126,12 @@ host_logs/
 # mobile DF heat map session (rdf_mapper.cpp)
 rdf_session.bin
 rdf_session.bin.tmp
+# bearing history (bearing_history.cpp; *.sqlite is ignored above too)
+bearing_history.sqlite
+bearing_history.sqlite-wal
+bearing_history.sqlite-shm
+# its archives (bearing_archive.cpp: the oldest data, compressed, one file per day)
+bearing_archive/
 # this receiver's own noise floors per tuner and gain (noise_floor.cpp)
 noise_floors.json
 noise_floors.json.tmp

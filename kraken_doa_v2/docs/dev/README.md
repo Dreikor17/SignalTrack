@@ -12,6 +12,7 @@ every session needs and points here.
 | `gps-bridge.md` | GPS bridge: a USB GPS on Windows for KrakenPi GPS - Port / Baud, Refresh, Connect (added in the Dreikor17 fork) |
 | `plugin-powerline.md` | Power-line noise (arcing) plugin: sparks locked to the mains -> sources with their own bearings (added in the Dreikor17 fork) |
 | `array-calibration.md` | Array calibration from ADS-B aircraft |
+| `bearing-history.md` | Bearing history = the DoA recording (the rail's Bearings, the DoA Recording box): bearing waterfall, long-term histogram as the timeline, the store, the DoA rows, exports, the replay of a span, LOG_* |
 | `configuration.md` | Configuration, MUSIC DoA, UCA element ordering |
 | `debug-playback.md` | Debug playback |
 | `decoder-log.md` | Decoder data log |
@@ -44,6 +45,7 @@ every session needs and points here.
 | `plugin-analogtv.md` | Analog TV plugin (PAL / NTSC luma, the video display) |
 | `plugin-beacon406.md` | 406 MHz distress beacons plugin |
 | `plugin-beacon121.md` | 121.5 / 243 MHz swept-tone distress beacons plugin |
+| `plugin-morse.md` | Morse code / ARDF foxes plugin (A1A / A2A / FM MCW, a channel per carrier, the IARU codes and cycles, a talker per fox from its own marks) |
 | `plugin-inmarsat-c.md` | Inmarsat-C (STD-C) TDM / EGC plugin; survey of the other Inmarsat services |
 | `plugin-inmarsat-aero.md` | Inmarsat Classic Aero plugin (P channel at every rate, ACARS / ADS-C, C channel voice, aircraft R / T bursts; All channels in the spectrum - every channel of the tuner's 2.4 MHz at once, the VFO locked on the band) |
 | `plugin-cells.md` | LTE / 5G NR Cell Decoder plugin |
@@ -54,6 +56,7 @@ every session needs and points here.
 | `plugin-ils.md` | ILS / VOR / marker plugin |
 | `plugin-ism.md` | ISM devices plugin |
 | `plugin-lora.md` | LoRa / Meshtastic / LoRaWAN plugin |
+| `plugin-m17.md` | M17 plugin (4FSK digital voice: Codec 2 through the system's libcodec2, packets, BERT, late join from the LICH; thresholds, spec choices, FER against theory) |
 | `plugin-pagers.md` | Pagers plugin (POCSAG + FLEX) |
 | `plugin-radar.md` | Pulse radar plugin |
 | `plugin-radiosonde.md` | Radiosonde plugin |
@@ -65,6 +68,7 @@ every session needs and points here.
 | `plugin-wildlife.md` | Wildlife collars plugin |
 | `range.md` | Range from signal strength, a VFO's level on mouseover |
 | `recorder.md` | IQ & audio recorder and playback of recordings |
+| `send-iq.md` | Send IQ to KrakenRF: the IQ of the antennas chosen (recorded 30-60 s, or a saved recording) to KrakenRF's write-only submission service |
 | `reference.md` | Hot paths, development tasks, key files, common issues, testing, dependencies |
 | `saved-frequencies.md` | Saved frequencies and map markers |
 | `saved-frequency-scan.md` | Saved-frequency scan |

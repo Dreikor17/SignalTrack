@@ -159,6 +159,7 @@ SIGNAL_PROCESSING_SRCS = \
 	$(SRCDIR)/signal_processing/fft_processor.cpp \
 	$(SRCDIR)/signal_processing/noise_floor.cpp \
 	$(SRCDIR)/signal_processing/fm_demodulator.cpp \
+	$(SRCDIR)/signal_processing/ssb_demod.cpp \
 	$(SRCDIR)/signal_processing/audio_mixer.cpp \
 	$(SRCDIR)/signal_processing/music_processor.cpp \
 	$(SRCDIR)/signal_processing/shared_decimator.cpp \
@@ -179,6 +180,7 @@ NETWORKING_SRCS = \
 DIGITAL_SRCS = \
 	$(SRCDIR)/digital/dig_report.cpp \
 	$(SRCDIR)/digital/dig_plugin.cpp \
+	$(SRCDIR)/digital/dig_secrets.cpp \
 	$(SRCDIR)/digital/digital_decoder.cpp
 
 UTILS_SRCS = \
@@ -221,13 +223,19 @@ APP_SRCS = \
 	$(SRCDIR)/ai_sandbox.cpp \
 	$(SRCDIR)/geo_address.cpp \
 	$(SRCDIR)/geo_http.cpp \
+	$(SRCDIR)/https_client.cpp \
+	$(SRCDIR)/submit.cpp \
 	$(SRCDIR)/incidents.cpp \
 	$(SRCDIR)/saved_freqs.cpp \
 	$(SRCDIR)/sf_scan_plan.cpp \
 	$(SRCDIR)/sf_scanner.cpp \
 	$(SRCDIR)/decoder_log.cpp \
+	$(SRCDIR)/decoder_secrets.cpp \
 	$(SRCDIR)/rdf_engine.cpp \
 	$(SRCDIR)/rdf_mapper.cpp \
+	$(SRCDIR)/bearing_history.cpp \
+	$(SRCDIR)/bearing_rotate.cpp \
+	$(SRCDIR)/bearing_archive.cpp \
 	$(SRCDIR)/vfo_level.cpp \
 	$(SRCDIR)/talker_doa.cpp \
 	$(SRCDIR)/trunk_follow.cpp \

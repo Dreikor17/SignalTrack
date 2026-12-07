@@ -194,7 +194,7 @@ announces: if two receivers on the network are both called `krakensdr`,
 rename one of them (or put `KRAKEN_CERT_HOST=krakensdr-2` in `.env`). A
 changed name makes a new certificate authority, which every device must
 install again (the log warns). A new certificate authority on purpose: the
-page's Telemetry sheet → HTTPS certificate → **New certificate authority**,
+page's ⚙ Setup Settings → Certificate → **New certificate authority**,
 or
 
 ```bash
@@ -215,13 +215,18 @@ docker-data/kraken_doa/api_token              web UI API token (if used)
 docker-data/kraken_doa/krakensdr-ca.crt       this receiver's certificate authority: install it once per device
 docker-data/kraken_doa/krakensdr-ca.key       ... its key (a secret), server.crt/.key the page's certificate,
                                               cert_options its scope (narrow / wide), *.retired.crt replaced ones
-docker-data/kraken_doa/doa_recordings/        DoA recordings
+docker-data/kraken_doa/doa_recordings/        DoA recordings (files exported from the DoA recording)
+docker-data/kraken_doa/bearing_history.sqlite the DoA recording (bearing history), up to its size limit
+docker-data/kraken_doa/bearing_archive/       ... its older days, compressed (one file per day, up to their limits);
+                                              keep it writable (a read-only folder: nothing is deleted from it) -
+                                              known limits in kraken_doa_v2/docs/dev/bearing-history.md
 docker-data/kraken_doa/recordings/            📼 IQ (SigMF) and audio recordings
 docker-data/codecs/                           optional self-built voice codecs (libmbe.so.1,
                                               cdecoder, sdecoder; libfdk-aac.so.2 for DAB+ -
                                               README "Digital voice codecs"; for Inmarsat Aero
                                               voice the libmbe.so.1 is libaeroambe's build, which
-                                              serves the other decoders too)
+                                              serves the other decoders too). Codec 2 (M17 voice)
+                                              needs nothing here: the image has Debian's libcodec2
 docker-data/whisper_models/                   Voice to Text speech models ("⬇ Get" in ⚙ Setup Settings → 🗣 Voice to Text)
 docker-data/kraken_doa/transcripts.jsonl      Voice to Text history (🗣 Transcription)
 docker-data/kraken_doa/decoder_logs/          Decoder Logging files (a folder per decoder, transcripts/),
