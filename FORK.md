@@ -1,4 +1,30 @@
-# Dreikor17/krakensdr_suite
+# SignalTrack
+
+*Software for a five-channel coherent receiver whose name this fork may no
+longer carry.*
+
+## Why the name changed
+
+This fork was published as `krakensdr_suite`, the same name as the original.
+On 2026-12-06 KrakenRF released version 1.1 of the KrakenSDR Source Available
+Licence, which covers `kraken_doa_v2/`. Section 3(e) now requires a modified
+version to have a name of its own, one that "must not contain 'Kraken',
+'KrakenSDR' or 'KrakenRF'". Version 1.0 had no such rule. Version 1.1 also
+states that it applies to earlier commits as well, so keeping the old name
+was not an option.
+
+Section 14 makes the stakes concrete: any dispute over the licence is to be
+"brought only in the state or federal courts located in Wyoming". Had this
+fork kept its name, KrakenRF could have sued me there, and could also seek an
+injunction in a court near me.
+
+How I feel about it: I respect KrakenRF's right to protect its trademark, and
+this fork still says plainly where the software comes from. But I am
+disappointed. This is a personal, non-commercial fork whose additions (and
+bug fixes offered back upstream) exist to make their hardware more useful. A
+rule that makes every hobbyist fork rename itself, backed by out-of-state
+courts, discourages exactly the community work that helps their product. I
+have complied, and I hope they reconsider.
 
 A fork of [krakenrf/krakensdr_suite](https://github.com/krakenrf/krakensdr_suite)
 with a few additions. It is not the KrakenRF original and is not made,

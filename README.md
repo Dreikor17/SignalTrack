@@ -1,3 +1,7 @@
+> **SignalTrack**: the Dreikor17 fork of krakensdr_suite, not the KrakenRF
+> original. What this fork adds, and why it was renamed: [FORK.md](FORK.md).
+> Changed in the Dreikor17 fork (2026-12-07): this note.
+
 # KrakenSDR Suite V2
 
 Software for the 5-channel KrakenSDR, the 4-channel KerberosSDR and the
