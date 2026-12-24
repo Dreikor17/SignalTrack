@@ -1,5 +1,6 @@
 #include "globals.hpp"
 #include "config.hpp"
+#include "net_ports.hpp"
 #include "utils/log_sanitize.hpp"
 #include "signal_processing/fft_processor.hpp"
 #include "signal_processing/noise_floor.hpp"
@@ -10,6 +11,8 @@
 #include "scanner_manager.hpp"
 #include "continuous_scanner.hpp"
 #include "sf_scanner.hpp"
+#include "edu_cal.hpp"
+#include "edu_stats_service.hpp"
 #include "trunk_follow.hpp"
 #include "networking/websocket_server.hpp"
 #include "networking/data_receiver.hpp"
@@ -40,8 +43,13 @@
 #include "recorder.hpp"
 #include "sweep.hpp"
 #include "power.hpp"
+#include "wifi_country.hpp"
 #include "updater.hpp"
 #include "submit.hpp"
+#include "offline_maps.hpp"
+#include "roads_import.hpp"
+#include "nav_guide.hpp"
+#include "roads_store.hpp"
 #include "sigclass_service.hpp"
 #include "digital/dig_plugin.hpp"
 #include "gps_bridge.hpp"   // Changed in the Dreikor17 fork: the Windows GPS bridge
@@ -72,6 +80,7 @@ atomic<int> active_num_elements{DOA_DEFAULT_ELEMENTS};  // Synced from the serve
 // KerberosSDR support mode (synced from the packet header's high bits)
 atomic<bool> server_kerberos_mode{false};
 atomic<bool> server_cal_stale{false};
+atomic<bool> server_manual_cal{false};
 // heimdall runs generic RTL-SDRs, no KrakenSDR (header flag 0x1000)
 atomic<bool> server_generic_rtlsdr{false};
 atomic<int> active_channel{0};
@@ -79,6 +88,7 @@ atomic<int> active_channel{0};
 atomic<bool> data_ready{false};
 atomic<bool> fm_enabled{true};
 atomic<bool> doa_enabled{true};
+atomic<bool> doa_educational{false};   // EDU_DOA: (edu_doa.hpp)
 atomic<bool> beamforming_enabled{false};
 atomic<int> ws_client_count{0};  // live browser WebSocket client count (dashboard)
 
@@ -184,6 +194,12 @@ static void handle_shutdown_signal(int) {
 }
 
 int main(int argc, char* argv[]) {
+    // The road-data importer (docs/dev/navigation.md rule I1): another mode
+    // of this executable, taken before anything of the receiver runs - no
+    // settings, no socket, no thread, no chdir, nothing printed but its own
+    // lines.
+    if (argc > 1 && std::strcmp(argv[1], "--roads-import") == 0) return roads_import_main(argc, argv);
+
     // Windows: UTF-8 console output (the log lines carry °, →, emoji) and
     // QuickEdit off - a click in the console window otherwise froze every
     // thread that logs. No-op on Linux. platform::fast_exit puts the console
@@ -263,6 +279,13 @@ int main(int argc, char* argv[]) {
     cout.rdbuf(&san_out);
     cerr.rdbuf(&san_err);
 
+    // Port overrides (include/net_ports.hpp): one that is not a port stops
+    // the start - a fallback to 8091 / 8092 would reach the live heimdall
+    if (const std::string bad = net_ports::check(); !bad.empty()) {
+        cerr << "Error: " << bad << " is not a port number (1-65535)" << endl;
+        return 1;
+    }
+
     // Store in global for use by other modules (MUSIC processor, beamformer, UI)
     active_num_elements.store(num_elements);
 
@@ -292,7 +315,7 @@ int main(int argc, char* argv[]) {
     cout << "KrakenSDR DoA for Heimdall - Raw Data Buffering Mode" << endl;
     cout << "=======================================================================" << endl;
     cout << "Active Elements: " << num_elements << " (of " << DOA_NUM_ELEMENTS << " max)" << endl;
-    cout << "Web UI: https://krakensdr:" << WEB_PORT << " (HTTPS required)" << endl;
+    cout << "Web UI: https://krakensdr:" << net_ports::web() << " (HTTPS required)" << endl;
     if (wb_variant_enabled.load()) {
         cout << "Mode: KrakenSDR WIDEBAND variant (IF " << WB_VARIANT_IF_HZ / 1e6
              << " MHz, high/low mixing-side control in web UI)" << endl;
@@ -332,6 +355,8 @@ int main(int argc, char* argv[]) {
     // ⏻ / ↻ the page's Shut down / Restart: which this installation offers
     // (the reboot / shutdown check runs on a worker thread)
     power::init();
+    // a Raspberry Pi's WiFi country (Setup Settings → System; a worker thread)
+    wificc::init();
     // ⬇ Setup Settings → Update: the checkout and its upstream (a worker thread)
     updater::init();
 
@@ -423,6 +448,23 @@ int main(int argc, char* argv[]) {
 
     // Signal ID: the classifier's worker (idle until SIGCLASS:1; parked in sweep mode)
     sigsvc::start();
+
+    // Offline maps (offline_maps.hpp): the saved map areas / MBTiles files in
+    // offline_maps/ - the folder looked at, the store's threads
+    offmap::start();
+
+    // Road data for directions (roads_store.hpp): roads/ looked at, an extract left
+    // waiting is prepared again, the store's thread
+    roads::start();
+    // Directions (nav_guide.hpp): the ready regions from the store, its release
+    // hook (rule G18), the tick and the route worker
+    nav::set_region_source([] {
+        std::vector<nav::Region> out;
+        for (const auto& r : roads::ready()) out.push_back({r.id, r.path, r.generation});
+        return out;
+    });
+    roads::set_release_hook(nav::release_region);
+    nav::start();
 
     // Start worker threads
     thread data_worker(DataReceiver::data_receiver_thread);
@@ -536,6 +578,8 @@ int main(int argc, char* argv[]) {
     // (The saved-frequency scan the same - its thread only: the tuning it
     // left isn't saved, the settings file keeps the user's)
     sfscan::shutdown();
+    educal::stop();      // the Calibration lab's connection
+    edustats::stop();    // Educational statistics' worker (broadcasts)
     trunk::save_now();   // the systems file's last unsaved change (trunk following)
     continuous_scanner.stop();
 
@@ -553,6 +597,13 @@ int main(int argc, char* argv[]) {
     rec::stop();
     // Send IQ to KrakenRF: an upload is cancelled (its thread joined)
     submit::shutdown();
+    // Offline maps: what is queued answered, every file closed clean (no -wal left)
+    offmap::stop();
+    // Directions: a search cancelled, the threads ended (nothing is kept) - before
+    // the road store, whose files it has open
+    nav::stop();
+    // Road data: a running importer told to stop (killed after 3 s); its extract stays
+    roads::stop();
 
     // Stop the web mapper worker (reads the same decimator/station state).
     web_mapper.stop();

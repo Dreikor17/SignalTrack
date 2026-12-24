@@ -72,7 +72,7 @@ void TcpDataServer::stop() {
     }
 }
 
-void TcpDataServer::broadcast_data(const std::vector<ComplexBuffer>& channel_data) {
+void TcpDataServer::broadcast_data(const std::vector<ComplexBuffer>& channel_data, uint64_t dropped_before, bool noise) {
     if (channel_data.empty()) return;
     
     std::lock_guard<std::mutex> lock(clients_mutex);
@@ -195,21 +195,30 @@ void TcpDataServer::broadcast_data(const std::vector<ComplexBuffer>& channel_dat
     //   bit 11 (0x800) = independent mode (every tuner its own receiver)
     //   bit 12 (0x1000) = generic RTL-SDRs: no coherent array, coherent mode
     //                     unavailable (set on every frame, with 0x800 / 0x400)
+    //   bit 14 (0x4000) = manual calibration mode (calibration_mode manual):
+    //                     heimdall calibrates only when the user asks; never
+    //                     with 0x100 (plain --kerberos keeps its own bit)
+    //   bits 16-31 = sets missing immediately before this packet on this
+    //                connection (dropped at L2-raw or by a downstream flush,
+    //                or skipped while the client was behind), saturating at
+    //                0xFFFF; 0 otherwise.
+    //                Written per client just before its send (below).
     // --kerberos_sw is intentionally NOT flagged: calibration is automatic
     // there, so the client should behave exactly as with a KrakenSDR.
     auto phase_state = get_phase_compensation_state_nonblocking();
     uint32_t phase_state_value = phase_state ? static_cast<uint32_t>(*phase_state) : 0;
-    if (kerberos_manual_cal_only()) {
-        phase_state_value |= 0x100u;
-        if (kerberos_cal_stale.load(std::memory_order_relaxed)) phase_state_value |= 0x200u;
-    }
+    if (kerberos_manual_cal_only()) phase_state_value |= 0x100u;
+    else if (manual_calibration_mode()) phase_state_value |= 0x4000u;
+    if (manual_cal_only() && manual_cal_stale.load(std::memory_order_relaxed)) phase_state_value |= 0x200u;
     if (mode == OperatingMode::WIDEBAND_SCAN) phase_state_value |= 0x400u;
     // bit 13 (0x2000) = sweep mode, always with 0x800: a client that doesn't
     // know sweep mode takes the stream for independent tuners
     if (independent || sweep) phase_state_value |= 0x800u;
     if (sweep) phase_state_value |= 0x2000u;
     if (generic_rtlsdr()) phase_state_value |= 0x1000u;
-    uint32_t noise_source_active = bias_tee_enabled.load() ? 1 : 0;
+    // the noise flag of THIS set, stamped when its samples were collected
+    // (RawSet::noise): never 0 on a set holding noise-source samples
+    uint32_t noise_source_active = noise ? 1 : 0;
 
     append_big_endian(packet, phase_state_value);
     append_big_endian(packet, noise_source_active);
@@ -255,21 +264,9 @@ void TcpDataServer::broadcast_data(const std::vector<ComplexBuffer>& channel_dat
             // source: (u - 127.5) / 127.5), so a code round-trips unchanged.
             // (x*127 + 128 mapped zero to 128 = +0.5 LSB: an identical DC
             // term on every channel, and merged codes 127/128.)
-            // I and Q alike over the interleaved floats, into space sized once
-            // (a push_back per byte + roundf kept it scalar: 4x slower). The
-            // rounding is roundf's, half away from zero, for v >= 0 (below 0
-            // clamps to 0 either way) - the same byte as
-            // clamp(roundf(v), 0, 255) for every non-NaN float (checked).
             const size_t at = packet.size();
             packet.resize(at + 2 * expected_samples);
-            const float* __restrict src = reinterpret_cast<const float*>(channel_data[ch].data());
-            uint8_t* __restrict dst = packet.data() + at;
-            for (size_t k = 0; k < 2 * expected_samples; k++) {
-                const float v = src[k] * 127.5f + 127.5f;
-                const float t = std::trunc(v);
-                const float r = (v - t >= 0.5f) ? t + 1.0f : t;
-                dst[k] = static_cast<uint8_t>(static_cast<int>(clamp(r, 0.0f, 255.0f)));
-            }
+            pack_iq_u8(channel_data[ch].data(), expected_samples, 127.5f, packet.data() + at);
         } else {
             // Channel data is missing or wrong size - send zeros (reuses the
             // 5s warn throttle above: same root cause, same per-broadcast rate)
@@ -307,30 +304,68 @@ void TcpDataServer::broadcast_data(const std::vector<ComplexBuffer>& channel_dat
         ssize_t n = sock_send(c.socket, data, len, MSG_NOSIGNAL);
         if (n >= 0) return n;
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return 0;
-        std::cerr << "TCP Data: client disconnected (" << strerror(errno) << ")" << std::endl;
+        const int err = errno;
+        // the drops not reported yet go out now, before the disconnect: a client
+        // stops reading a second or two before its socket closes (a kraken_doa
+        // shutting down), and with no client left nothing reports them until the
+        // next one connects - they then read as that new client's, never told
+        if (dropped_since_warn > 0) {
+            last_drop_warn = std::chrono::steady_clock::now();
+            std::cerr << "TCP Data: slow client(s), dropped " << dropped_since_warn
+                      << " packet(s) since the last report (a client that disconnects is never told its own)"
+                      << std::endl;
+            dropped_since_warn = 0;
+        }
+        std::cerr << "TCP Data: client disconnected (" << strerror(err) << ")" << std::endl;
         c.active = false;
         return -1;
+    };
+    // The gap signal (phase_state bits 16-31, the bytes at +12 / +13): what
+    // THIS client misses before this packet - the sets that never went out plus
+    // the packets it was skipped. Written per client before its send; a
+    // skipped packet's count waits for the client's next one, so a hole is
+    // told exactly once, in the first packet the client gets after it.
+    auto tell_gap = [&packet](uint64_t sets) {
+        const uint32_t g = static_cast<uint32_t>(std::min<uint64_t>(sets, 0xFFFFu));
+        packet[12] = static_cast<uint8_t>(g >> 8);
+        packet[13] = static_cast<uint8_t>(g);
     };
     for (auto& client : clients) {
         if (!client->active) continue;
 
         // Finish the in-flight packet first.
         if (!client->tx_buffer.empty()) {
-            ssize_t n = send_some(*client, reinterpret_cast<const uint8_t*>(client->tx_buffer.data()),
-                                  client->tx_buffer.size());
+            ssize_t n = send_some(*client, reinterpret_cast<const uint8_t*>(client->tx_buffer.data()) + client->tx_sent,
+                                  client->tx_buffer.size() - client->tx_sent);
             if (n < 0) continue;
-            client->tx_buffer.erase(0, static_cast<size_t>(n));
-            if (!client->tx_buffer.empty()) {
+            client->tx_sent += static_cast<size_t>(n);
+            if (client->tx_sent < client->tx_buffer.size()) {
                 dropped_since_warn++;  // still behind: skip this packet whole
+                client->untold_sets += dropped_before + 1;
                 continue;
             }
+            client->tx_buffer.clear();
+            client->tx_sent = 0;
         }
 
+        // a client that has had nothing yet misses nothing: its first packet tells 0 (the
+        // hole before it - dropped_before, packets skipped before its first byte - happened
+        // before its stream began)
+        tell_gap(client->sent_any ? client->untold_sets + dropped_before : 0);
         ssize_t n = send_some(*client, packet.data(), packet.size());
         if (n < 0) continue;
         if (n == 0) {
-            dropped_since_warn++;  // nothing of it went out: drop it whole
-        } else if (static_cast<size_t>(n) < packet.size()) {
+            // nothing of it went out: drop it whole (before the client's first
+            // byte not even a drop: its stream has not begun - neither told nor counted)
+            if (client->sent_any) {
+                dropped_since_warn++;
+                client->untold_sets += dropped_before + 1;
+            }
+        } else {
+            client->sent_any = true;
+            client->untold_sets = 0;
+        }
+        if (n > 0 && static_cast<size_t>(n) < packet.size()) {
             client->tx_buffer.assign(reinterpret_cast<const char*>(packet.data()) + n,
                                      packet.size() - static_cast<size_t>(n));
         }
@@ -339,7 +374,7 @@ void TcpDataServer::broadcast_data(const std::vector<ComplexBuffer>& channel_dat
         std::chrono::steady_clock::now() - last_drop_warn > std::chrono::seconds(5)) {
         last_drop_warn = std::chrono::steady_clock::now();
         std::cerr << "TCP Data: slow client(s), dropped " << dropped_since_warn
-                  << " packet(s) since the last report" << std::endl;
+                  << " packet(s) since the last report (told to the client in its next header)" << std::endl;
         dropped_since_warn = 0;
     }
 }

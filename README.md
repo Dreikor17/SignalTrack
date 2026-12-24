@@ -80,7 +80,8 @@ build_windows.bat                      # installs MSYS2 (the compiler) if needed
 run.bat                                # starts both programs (run.bat stop stops them)
 ```
 
-Each tuner needs the WinUSB driver once (Zadig). The driver step, options
+The tuners need the WinUSB driver, installed once with Zadig (one tuner is
+enough: Windows applies it to all with the same USB ID). The driver step, options
 and troubleshooting are in [WINDOWS.md](WINDOWS.md).
 
 ### macOS
@@ -124,6 +125,7 @@ Options:
 | `--ext_noise` | Add-on antenna array with its own noise source on the CH0 bias tee |
 | `NO_TMUX=1 ./run.sh` | No terminal dashboards; log to `logs/` instead |
 | `NO_AUTOBUILD=1 ./run.sh` | Don't build first (see below) |
+| `USB_RESET=0 ./run.sh` | Don't reset a dongle that stops sending samples (Linux) |
 
 **Automatic build.** If a program isn't built yet, was built for another CPU
 (an SD card moved from a Pi 5 to a Pi 4) or is older than a `git pull`,
@@ -156,6 +158,11 @@ permission, without the boot service (e.g. a desktop PC started with
 `run.sh`), run `./install-pi-service.sh --power-only` (it asks for your sudo
 password once; `--power-only --uninstall` takes it away again), then
 restart the software. `KRAKEN_NO_POWER=1 ./run.sh` hides the buttons.
+
+**WiFi country (Raspberry Pi).** Setup Settings → **System** → WiFi country:
+pick the country you are in and press **Set** (it decides which WiFi channels
+and power the Pi may use). On a Pi set up before this existed, the page shows
+the command to run once: `./install-pi-service.sh --wifi-only`.
 
 **Update from the web page.** Setup Settings (the ⚙ at the top right of
 the DOA page) → **Update** shows the version running. **Check for
@@ -417,7 +424,10 @@ Tick **Digital decoder** on a VFO and pick a decoder, or **Auto detect**.
 Each decoder in use has a tab in the panel under the waterfall (the
 **Decoders** button) with its settings, the decoded data and an event log;
 **All decoders** at the end of the tabs lists every installed decoder (type
-to filter) and shows the one you pick. Any number of VFOs can decode at once.
+to filter) and shows the one you pick. A tab whose decoder no VFO is running
+has an **X** that closes it (nothing is cleared); it comes back when a VFO
+runs that decoder, when it has something new, or from **All decoders**. Any
+number of VFOs can decode at once.
 
 | Decoder | What you get |
 |---|---|
@@ -429,17 +439,18 @@ to filter) and shows the one you pick. Any number of VFOs can decode at once.
 | [APRS](kraken_doa_v2/plugins/aprs/README.md) | Stations, objects, positions, messages |
 | [ADS-B](kraken_doa_v2/plugins/adsb/README.md) (1090 MHz) | Aircraft with position, altitude, speed, squawk; a sortable table of all aircraft |
 | [UAT](kraken_doa_v2/plugins/uat/README.md) (978 MHz, United States) | Aircraft, rebroadcast traffic, ground stations and their weather / NOTAM text |
-| [SSR / Mode S / TCAS interrogations](kraken_doa_v2/plugins/ssr1030/README.md) (1030 MHz) | The radars, multilateration stations and aircraft that ask the questions ADS-B answers |
+| [SSR / Mode S / TCAS interrogations](kraken_doa_v2/plugins/ssr1030/README.md) (1030 MHz) | Spectrum management and interference hunting on 1030 / 1090 MHz: the radars, multilateration stations and aircraft that ask the questions ADS-B answers, each with its interrogation rate and bearing |
 | [ACARS](kraken_doa_v2/plugins/acars/README.md), [VDL Mode 2](kraken_doa_v2/plugins/vdl2/README.md) | Aircraft datalink messages: registration, flight, label, text; VDL2 ground stations on the map |
 | [Inmarsat Classic Aero](kraken_doa_v2/plugins/inmarsat_aero/README.md) (L-band satellite, 1545-1555 MHz; aircraft at 1626-1660 MHz) | The satellite datalink to aircraft (P channel, every rate, found automatically): log-ons, channel assignments, ACARS messages, ADS-C positions on the map; C channel voice (see [Digital voice codecs](#digital-voice-codecs)); the aircraft's own bursts with a bearing per aircraft. Its **All channels in the spectrum** option decodes every channel of the tuner's whole 2.4 MHz at once and plays every call in it (the VFO is then locked on the band, as for ADS-B) |
 | [FLARM / OGN](kraken_doa_v2/plugins/flarm/README.md) (868 / 915 MHz) | Gliders and light aircraft. OGN trackers give a position; FLARM is encrypted, so only its ID and bearing |
 | [DME / TACAN](kraken_doa_v2/plugins/dme/README.md) (962-1213 MHz) | Morse ident, channel and its VOR / ILS pairing, TACAN bearing, aircraft interrogations |
 | [ILS / VOR / markers](kraken_doa_v2/plugins/ils/README.md) | Localizer and glide slope deviation, VOR radial, marker beacons, Morse idents |
-| [Pulse radar](kraken_doa_v2/plugins/radar/README.md) (1215-1400 MHz and others) | Pulse width, chirp, PRF and PRI pattern, antenna rotation, beam width |
+| [Pulse radar](kraken_doa_v2/plugins/radar/README.md) (1215-1400 MHz and others) | Spectrum management and interference hunting: each radar's pulse width, chirp, PRF and PRI pattern, antenna rotation, beam width and bearing |
 | [AIS](kraken_doa_v2/plugins/ais/README.md) (162 MHz) | Ships, base stations, aids to navigation |
 | [406 MHz distress beacons](kraken_doa_v2/plugins/beacon406/README.md) | EPIRB / ELT / PLB: beacon ID, country, type, position. Self-tests are shown as tests |
 | [121.5 / 243 MHz distress beacons](kraken_doa_v2/plugins/beacon121/README.md) | ELT / EPIRB / PLB swept-tone homing, also 406 MHz beacons' homers: carrier, sweep, rate, pauses, Morse letter, a bearing per beacon. AM voice and plain carriers are not beacons |
 | [Inmarsat-C / STD-C](kraken_doa_v2/plugins/inmarsat_c/README.md) (L-band satellite, 1530-1545 MHz) | The NCS common channel and the LES TDM channels: network and station identity, EGC SafetyNET / FleetNET messages (navigational and weather warnings, search and rescue, group calls) put together from their packets, repeats shown once |
+| [GNSS](kraken_doa_v2/plugins/gnss/README.md) (L1 1575.42 MHz; BeiDou B1I, GLONASS G1 or NavIC L5 by its Band option) | GPS, Galileo, BeiDou, GLONASS, QZSS, SBAS and NavIC satellites: navigation data, a position and time fix, a bearing per satellite; jammers (kind, strength, bearing) and spoofing checks, Galileo OSNMA authentication too. Needs active GNSS antennas on the bias tees |
 | [Radiosondes](kraken_doa_v2/plugins/radiosonde/README.md) (400-406 MHz) | Weather balloons (RS41, DFM, M10 / M20, iMet, LMS6, MRZ): position, weather data, flight track, a sounding |
 | [ISM devices](kraken_doa_v2/plugins/ism/README.md) (315 / 345 / 433 / 868 / 915 MHz) | About 140 device models: weather stations, tyre pressure sensors, key fobs, alarm sensors, energy meters |
 | [LoRa / Meshtastic / LoRaWAN](kraken_doa_v2/plugins/lora/README.md) | Meshtastic's public default channel (text, node names, positions) and the private channels you enter a key for; the clear headers of everything else |
@@ -452,8 +463,8 @@ to filter) and shows the one you pick. Any number of VFOs can decode at once.
 
 Things to know:
 
-- **Decoders that tune for you.** ADS-B, UAT, the 1030 MHz decoder, AIS and
-  the 406 MHz and 121.5 MHz beacon decoders put the VFO on their own frequency when picked.
+- **Decoders that tune for you.** ADS-B, UAT, the 1030 MHz decoder, AIS,
+  GNSS and the 406 MHz and 121.5 MHz beacon decoders put the VFO on their own frequency when picked.
 - **Whole-band decoders.** ISM, FLARM, LoRa, pulse radar, Digital TV, DAB
   and LTE / NR cells use the tuner's full 2.4 MHz: tune the receiver to the
   band (DAB: to the block, e.g. 12C = 227.360 MHz). Auto detect leaves out ADS-B and any decoder that needs a wider VFO
@@ -557,12 +568,82 @@ What each protocol needs:
 - Following pauses while a scanner runs. DMR Capacity Plus and Connect Plus
   calls are not followed.
 
+### Calibration
+
+In Coherent mode Heimdall keeps the tuners in step with the built-in noise
+source: it aligns their samples (sample sync) and their phases (phase
+calibration) at start, after a retune or a gain change, and when its
+periodic check finds a drift. Heimdall's page (port 8070) shows the state
+and has **Check Calibration** and **Full Recalibration**.
+
+**Manual calibration.** The KrakenSDR DOA page's **Educational** mode
+(operating mode selector) has a **Calibration lab**: its **Manual** switch
+stops heimdall's automatic calibration, and you then run each step
+yourself - the **Noise source**, **Sync samples** and **Scramble samples**
+(moves each channel's samples to a random lag, up to the slider's 10 to
+10000 samples, so you can sync them again), **Measure Phase**, **Apply Phase
+Corrections** (or both at once: **Measure + Apply Phase Corrections**) and
+**Clear** (the raw phase; the sample sync stays) - while watching the
+sample alignment, the lag graphs and the DoA. A retune or gain change keeps
+the calibration but marks it **stale**; a lost sample sync (coherence loss)
+leaves it uncalibrated until you calibrate again. Leaving Educational mode
+switches heimdall back to automatic calibration, and heimdall always starts
+automatic; heimdall's page shows a "Manual calibration (Educational mode)"
+banner while it lasts. Scripts can do the same over the control port (8092,
+`set_calibration_mode`). A KerberosSDR without antenna switches
+(`--kerberos`) is always manual.
+
+**Restart heimdall** (at the bottom of the calibration card) stops Heimdall
+and starts it again: the dongles reopen with new, unsynchronised sample
+lags (and calibrates them again). It needs Heimdall started by
+`run.sh`, Docker or `krakensdr.exe`. The **Cross-Correlation** graphs have
+a **Zoom** setting: **Auto** keeps lag 0 and the correlation peak in view,
+so you can watch the peak walk to 0 while Sync Samples runs; each graph's
+title shows the peak's lag.
+
+**For MATLAB, GNU Radio and other external tools.** The same steps are
+JSON commands on port 8092 (`set_calibration_mode`, `set_noise_source`,
+`calibration_step`, `apply_calibration`, `clear_calibration`, and
+`shift_lags` / `scramble_lags` to move the lags by chosen or random
+amounts; the status
+there reports the state, the lag of every channel in samples and the
+measured phase and gain), and the IQ stream on port 8091 says in its header
+whether the samples are calibrated (the state's low byte; bit `0x4000` =
+manual mode, `0x200` = stale). Details:
+[heimdall_v2/README.md](heimdall_v2/README.md) and
+[the protocol documents](gr-krakensdr_v2/docs/).
+
 ### Direction finding
 
 Direction finding needs Coherent mode.
 
 - **Live bearing.** MUSIC DoA for every VFO, as a plot and as a lobe and
   bearing line on the map.
+- **Educational mode** (top bar → Mode → **Educational**): Coherent mode
+  for teaching. The page keeps what is about the array and direction
+  finding - the spectrum, the VFOs, MUSIC DoA and its array settings,
+  Beamforming, the IQ recorder, Display, Bearings - and hides the rest
+  (decoders, transcription, scanners, saved frequencies, Signal ID, the
+  map, Station, drive mode). DoA is switched on, and every VFO's DoA
+  plot shows four direction-finding methods at once, all computed from the
+  same antenna covariance, so they can be compared side by side - with
+  the curves over angle, each method's peak and -3 dB width, and the
+  covariance's eigenvalues under the plot. **Bartlett** (delay-and-sum)
+  steers the array's beam around: robust, but its lobe is as wide as the
+  array is small, so two transmitters closer than about a beamwidth merge
+  into one peak. **Capon** (MVDR) forms, for each direction, the beam that
+  passes it and suppresses everything else: narrower peaks, separates close
+  sources at good SNR. **MEM** (Burg's maximum entropy, referenced to
+  ANT0) gives sharp peaks, sometimes with spurious ones. **MUSIC** uses the
+  noise subspace: the sharpest peaks, but it needs the number of sources
+  (**Sources**) right and fails on coherent sources (a reflection of the
+  same signal). Things to try: two transmitters on one channel at close
+  bearings (Bartlett shows one lobe, the others two), a weak signal, the
+  wrong number of sources, more averaging. The eigenvalue bars show how
+  many signals stand above the noise. **Simulation** needs no
+  transmitter and no calibration: choose **Simulated** for a computed signal
+  at any bearing, then add multipath and phase errors. Display only: logging, the map and
+  everything else use MUSIC.
 - **A bearing per transmitter.** When a signal names its transmitter (a
   radio ID, callsign, aircraft address, ship, sonde serial, cell ID ...),
   each one gets a bearing from its own transmissions only. Several radios
@@ -584,7 +665,8 @@ Direction finding needs Coherent mode.
   level and the confidence, or why there is no bearing. Big buttons: the
   previous / next VFO, audio on / off, Follow, reset the bearings, zoom,
   the map's layers, **Day** (a light, high-contrast look for daylight) /
-  **Night**, and **Exit** (or Esc). The screen stays on while it is open
+  **Night**, **Navigate** (turn-by-turn directions, see [Map](#map)), and
+  **Exit** (or Esc). The screen stays on while it is open
   (browsers with the Screen Wake Lock API). The rest of the page comes back
   as it was.
 - **Range from signal strength.** From one bearing, the signal's level and
@@ -641,15 +723,89 @@ map - and the tools: Viewshed and Range (a panel of their own) and Replay
   and shown as markers for 24 hours.
 - **The station**: click and drag it to move it, or right-click →
   **Set station here**.
-- **Map provider**: OpenStreetMap and Esri imagery need no key. With your
-  own API key you can switch to Mapbox, Google Maps, Azure Maps, MapTiler,
-  Thunderforest, Stadia Maps, HERE or any tile URL: the **Map** tab of
-  **Setup Settings** (the cog at the right of the top bar). The provider
-  and key are kept in that browser only, and **Test** checks the key before
-  you save it.
+- **Map provider**: OpenStreetMap and Esri imagery, USGS The National Map
+  (USA) and Sentinel-2 cloudless 2016 (EOX, the whole world) need no key.
+  With your own API key you can switch to LINZ Basemaps (New Zealand),
+  Mapbox, Google Maps, Azure Maps, MapTiler, Thunderforest, Stadia Maps,
+  HERE or any tile URL: the **Map** tab of **Setup Settings** (the cog at
+  the right of the top bar). The provider and key are kept in that browser
+  only, and **Test** checks the key before you save it.
+- **Vector map**: Layers → Base map also has **Vector** - OpenStreetMap
+  as a vector map from the internet (VersaTiles' free tile server,
+  tiles.versatiles.org; no key): sharp at every zoom and lighter on data
+  than picture tiles. Street stays the default. **Vector Style** (Auto /
+  Light / Dark) sets its colours, and those of a saved vector map. If the
+  server doesn't answer or its map can't be used, a saved map that covers
+  the view or else Street is shown in its place; when the server answers
+  again, Vector comes back by itself. Another server of the same kind can
+  be set in the **Map** tab of **Setup Settings** ("Vector layers server").
+- **Offline maps** (Layers → Tools): keep parts of the map in the receiver,
+  so it works in the field without internet - in every browser that opens
+  the receiver. **Download a map** stores OpenStreetMap as a vector map
+  (sharp at every zoom, a light and a dark style): take the view on screen
+  or find a place by name - a city, a state, a country -, pick the detail,
+  and your browser reads the parts it needs of the VersaTiles map file
+  (download.versatiles.org, free) and hands them to the receiver. Do it
+  while the browser reaches both the internet and the receiver, and keep
+  the page open until it is done; **Resume** carries on after a break. The
+  map then shows up in Layers → Base map as "OpenStreetMap (vector)" and is
+  drawn in the browser by MapLibre GL, which the receiver serves itself.
+  You don't have to pick it: where it covers the whole view it is drawn in
+  place of an online street map (Street or Vector), without asking the
+  internet (Layers → Base map → **Use saved maps**, on by default), and
+  when an online map doesn't answer, whatever saved map covers the view is
+  drawn instead of a grid.
+  **Save this view** stores the base map shown, for the area
+  on screen, down to the detail you pick; your browser fetches the tiles,
+  so keep the page open until it is done. It is offered only where the map
+  source allows it: USGS, Sentinel-2 cloudless 2016, LINZ, and a custom tile
+  URL (your own tile server, or one whose terms allow saving). OpenStreetMap's
+  tile server, the Vector layers' server (use **Download a map** for that
+  map), Esri, Mapbox, Google, Azure and HERE don't allow it; MapTiler,
+  Thunderforest and Stadia Maps allow it only on paid plans or contracts,
+  with conditions a receiver that shows the maps to other browsers doesn't
+  clearly meet - so it isn't offered for them either. Or **Add file**: an MBTiles file - raster tiles
+  you made yourself (QGIS, GDAL), or a ready-made OpenStreetMap vector map
+  of a whole region: Geofabrik's download pages (download.geofabrik.de)
+  offer one for many countries, states and cities as
+  `<region>-shortbread-1.0.mbtiles` (Berlin 49 MB, California 850 MB). A
+  large file is quicker copied straight into the receiver's `offline_maps`
+  folder, which works for every MBTiles file. Saved maps show up in Layers →
+  Base map. A badge beside the Layers button says where the map in view
+  comes from: **Offline map** (this receiver - it works without internet),
+  **Online map** (the internet), **Online + saved** (partly a saved area)
+  or **No internet**. All of it
+  lives in that folder on the receiver, one file per map, so the maps
+  travel with the receiver and can be copied to another one.
+- **Directions** (turn by turn, without internet): right-click (long press
+  on a touch screen) the map → **Directions to here**; a marker, a search
+  result and a transmitter in the **DF** panel have a **Directions** button;
+  in drive mode **Navigate** → **To the transmitter** (the estimate for the
+  VFO shown) or **Pick on the map**. The receiver works out the route from
+  its own road data and the station's GPS position (Station Information →
+  GPS; **Phone** takes the position of the phone or tablet showing the
+  page). The map shows the route and a Directions panel lists the steps;
+  your browser speaks them (**Voice** switches that off) and the radio's
+  audio is lowered meanwhile. Leave the route and a new one is worked out
+  by itself. In drive mode a card shows the next turn and the map turns
+  with the heading and tilts like a car navigator: the round compass button
+  switches between north up and heading up, the button beside it between
+  tilted and top down. Dragging the map only turns **Follow** off - the
+  view stays as it is; **Follow** brings the vehicle back.
+  Directions need **road data** for your region, once: Layers → Offline
+  maps → **Road data**, type the country or region (or take the one
+  offered for the map's view) and press **Download**. The receiver
+  downloads the region's OpenStreetMap extract from Geofabrik
+  (download.geofabrik.de, free) and prepares it - for New Zealand 408 MB
+  downloaded, 61 MB kept, prepared in under half a minute on a PC and about
+  two minutes on a Raspberry Pi 4. A receiver without internet takes the
+  extract as a file instead (**Add file**, an `.osm.pbf` from Geofabrik's
+  pages). Road data is not the map's picture: for a map without internet
+  also use **Download a map** above.
 
 Map tiles, terrain, masts and address lookups come from the internet,
-loaded by your browser. Without a connection the map still works on a plain
+loaded by your browser (road data is downloaded by the receiver). Without a
+connection the map shows what Offline maps keeps, and elsewhere a plain
 latitude / longitude grid.
 
 ### Saved frequencies and scanning
@@ -676,14 +832,20 @@ ADS-B, DAB and more - right above the signal on the spectrum, and lists them
 in the box. Click a label to tune the selected VFO to that signal with the
 right decoder, demod and bandwidth. It looks at half a second of one tuner
 every few seconds, a few percent of one core, and needs the model file
-`kraken_doa_v2/sigclass.model`. It pauses in Sweep mode, where the tuners
-hop too fast to look at one band.
+`kraken_doa_v2/sigclass.model`. In Sweep mode the tuners hop too fast to
+look at one band, so for each look the sweep waits half a second on one
+step (the box says so; at most 15 % of the sweep's time, busy steps first).
+The labels appear on the sweep's spectrum; a click on one zooms in on the
+signal - nothing is tuned in that mode. This needs heimdall and the
+receiver from the same version; with an older heimdall Signal ID stays
+paused in Sweep mode.
 
 ### Recording and logging
 
 - **IQ & Audio Recorder**: the calibrated IQ samples of every antenna
   (the whole 2.4 MHz, or one VFO's band) as a [SigMF](https://sigmf.org)
-  recording, and VFO audio as WAV or Opus. **Open** plays an IQ recording
+  recording - in Independent or Wideband mode each tuner's samples at its
+  own frequency - and VFO audio as WAV or Opus. **Open** plays an IQ recording
   back through the receiver as if the antennas picked it up again. The
   full band is 24 MB/s with 5 antennas, too fast for an SD card: use a USB
   SSD or record one VFO's band. IQ recordings include the station's position
@@ -735,8 +897,9 @@ it up: [AI assistant setup](#ai-assistant-setup).
 
 ### Digital voice codecs
 
-A decoder can play the voice of a call: click **Listen** in its tab, or
-set the VFO's demod to **Digital**. Encrypted calls can't be decoded.
+A decoder can play the voice of a call: set the VFO's **Demod** to
+**Digital** on its card - the VFO is then heard (its speaker and the top
+bar's audio go on). Encrypted calls can't be decoded.
 
 | System | Voice codec | Needs |
 |---|---|---|
@@ -1077,6 +1240,7 @@ Python and the command that installs them. They are not in the Docker image: gen
 | The whole suite in one file | [docs/dev/suite-reference.md](docs/dev/suite-reference.md) |
 | Writing a decoder plugin | [kraken_doa_v2/plugins/SDK.md](kraken_doa_v2/plugins/SDK.md) |
 | IQ recording format | [kraken_doa_v2/SIGMF.md](kraken_doa_v2/SIGMF.md) |
+| Your own program: the coherent samples and control | [heimdall_v2/docs/api-guide.md](heimdall_v2/docs/api-guide.md) |
 | GNU Radio source block | [gr-krakensdr_v2/](gr-krakensdr_v2/) |
 
 The files under `docs/dev/` are developer notes, but they describe each

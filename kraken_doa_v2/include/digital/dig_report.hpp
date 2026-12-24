@@ -29,7 +29,8 @@ std::string mode_string(Mode m, const std::string& plugin_id);
 bool parse_mode_string(const std::string& s, Mode* m, std::string* plugin_id);
 bool valid_plugin_id(const std::string& id);   // [a-z0-9_-]{1,32}, not "sdk"
 // A plugin's id now when it was renamed (saved settings name the old one:
-// "sfn" -> "dtv", "ctcss" -> "analog_id", "pocsag" -> "pagers"), else the id itself
+// "sfn" -> "dtv", "ctcss" -> "analog_id", "pocsag" -> "pagers", "gps" -> "gnss"),
+// else the id itself
 std::string renamed_plugin(const std::string& id);
 
 // The VFO decoder's logging mode (the decoder tab's "Logging"): what it writes
@@ -174,7 +175,21 @@ public:
     // {"<plugin>.<key>":[[value, label],...]} (the keys as in the status's opts.plugin)
     std::string choices_json() const;
 
+    // --- An option's live state (kp::Host::option_state), checked and cleaned by
+    // the caller; all three "" removes it. Run-time state only, NOT cleared by
+    // clear_all() (a cleared log must not lose it: the plugin sends a state only
+    // when it changes) - per plugin when its process starts, stops, crashes or
+    // gets a RESET (opt_state_clear), all with the decoder switched; never persisted
+    void opt_state_set(const std::string& plugin, const std::string& key, const std::string& state, const std::string& badge,
+                       const std::string& note);
+    void opt_state_clear(const std::string& plugin);
+    void opt_state_clear_all();
+    // {"<plugin>.<key>":{"state":..,"badge":..,"note":..}} - empty fields left out
+    std::string opt_state_json() const;
+
 private:
+    struct OptState { std::string state, badge, note; };
+    std::map<std::string, OptState> opt_state_;   // "<plugin>.<key>"
     // "<plugin>.<key>" -> (value, label) pairs
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> choices_;
     static constexpr size_t MAX_CHOICES_BYTES = 32768;   // values + labels of all lists

@@ -9,6 +9,8 @@ KrakenRF original.
    and when that fails "say the auto detection failed and offer the user to
    put in the COM port and BAUD rate". The location choices stay as upstream
    has them, with Mobile App marked "not implemented yet".
+   (KrakenRF has since built it, as **Phone**: `nav-phone-position.md`; the
+   label is theirs again since the 2026-12-24 merge.)
 2. After the first field test: "have the gpsd run silently and not pop up a
    command prompt or PowerShell window".
 3. After the second: "ditch the auto connect GPS at launch. Just have the com
@@ -87,10 +89,9 @@ sends NMEA 0183 on a COM port.
   "ports":[{"port","name"}]}}` - only where the bridge is available (no key on
   Linux or an older receiver). `state`: off (another source), idle (no Connect
   yet), starting, searching, running, lost, failed, busy, stopped.
-- **Location**: "Mobile App" is labelled "(not implemented yet)" - the
-  receiver takes no position from the phone app (`station_info.hpp`: it
-  resolves to 0's; the app's API, NATIVE_APP_API.md, has no location command;
-  in kraken_doa v1 the same choice was "None").
+- **Location**: KrakenRF's list as it is. Until the 2026-12-24 merge "Mobile
+  App" was labelled "(not implemented yet)" here; it is now their **Phone**
+  source (`nav-phone-position.md`), which stops the bridge like any other.
 
 ## Field tests (the laptop, a KrakenSDR, one USB GPS - the only COM port)
 
@@ -135,4 +136,4 @@ sends NMEA 0183 on a COM port.
   Auto again when COM5 disappears; Connect sends `GPS_CONNECT:COM5,9600` /
   `GPS_CONNECT:auto`; "Searching COM5 at 9600…", "No GPS on COM5" with "COM5 is
   in use by another program" under it, "COM5 · 9600 baud"; hidden with another
-  location source; "Mobile App (not implemented yet)" in the Location list.
+  location source.

@@ -190,6 +190,10 @@ are decimal; booleans are `1`/`0` unless noted.
 | `ULA_MODE:<FORWARD\|BACKWARD\|BOTH>` | ULA front/back truncation. Resolves the linear-array mirror ambiguity by zeroing one half-plane of the pseudospectrum (forward = within ±90° of 0°). No effect unless topology is `ULA`. Default `BOTH`. |
 | `ARRAY_OFFSET:<deg>` | Array orientation offset (0–359) added to the reported bearing; rotates the pseudospectrum so it aligns with the array's physical mounting. Applies to all topologies. Default `0`. |
 | `MUSIC_FB_AVERAGING:<0\|1>` | Forward-backward covariance averaging. Doubles the effective snapshot support and partially decorrelates coherent multipath. Only valid for a centro-symmetric array, so it is applied only while topology is `ULA` (inert otherwise). Default `0`. |
+| `EDU_DOA:<0\|1>` | Educational mode: every VFO's MUSIC also computes Bartlett, Capon (MVDR) and MEM from the same covariance, sent as the type 3 frame's trailer (§5.4) - for comparing the methods on the page; nothing operational uses them. Saved, echoed and replayed; off by default; `system_status.edu_doa` carries the state (an older receiver has no such key). |
+| `EDU_STATS:1` | Educational mode: the raw-sample statistics for the next 10 s (renew it every few seconds): ~25 times a second `{"edu_xc":{n, channels, noise, significance, ch:[{lag, peak, phase, l0, c, w0, ws, w}]}}` (each channel's cross-correlation with CH0: `c` = \|c(l)\| for l = l0 .. l0 + 64 around its peak; `w[k]` = the largest \|c\| of the `ws` lags from w0 + k ws, in thousandths, from lag 0 to the peak with a margin), 10 times a second `{"edu_hist":{n, channels, noise, ch:[{lo, mean, std, i, q}]}}` (the I / Q byte histograms: `i[k]`, `q[k]` = the count of byte `lo` + k), once a second also `{"edu_stats":{n, channels, noise, significance, ch:[{hist_i, hist_q, i, q, clip, lag, peak, phase}]}}`, to every page (`include/signal_processing/edu_stats.hpp` holds the definitions; `lag` > 0 = the channel runs behind CH0). Not saved or echoed; `EDU_STATS:0` is accepted and does nothing. |
+| `EDU_SMOOTH:<0\|2..8>` | Educational mode, ULA: spatial smoothing with L-element subarrays for the educational curves and estimates (trailer bit 6); 0 = off. Saved and replayed. |
+| `EDU_OFFSET:off` / `EDU_OFFSET:on=1;err=<0\|1>;bearing=<deg\|none>;sim=<0\|1>;snr=<dB>;phase=<p0>,...;gain=<g0>,...;paths=<deg>:<dB>:<phase>:<coherence>\|...` | Educational mode only: `sim=1` puts a simulated signal from `bearing` in place of the received one (`snr` per antenna, ±60 dB), with up to 4 multipath arrivals (level and phase against the direct path, coherence 0..1); then per channel the phases and heimdall's measured gains (`gain`, ±40 dB, corrected; not on a simulated signal) unless `err=0`. `bearing` is MUSIC's azimuth with the array offset (counter-clockwise; compass = 360 − azimuth), `none` = no simulated signal; every key optional. Not saved or replayed; switched off with Educational mode; the state goes to every page as `{"edu_offset":{"on","bearing","phase_deg","gain_db","errors","sim","snr","paths":[{"bearing","level","phase","coh"}]}}`. Those frames are marked like noise-source frames: the DoA log, map and web mapper skip them, and so does the 8081 page unless Debug is on. |
 | `MUSIC_COVARIANCE_ALPHA:<a>` | Temporal covariance smoothing across updates: `R_avg = (1-a)*R_avg + a*R_frame`. `a` is the newest-frame weight, clamped to `0.05..1.0`; `1.0` = off (default). The average resets on retune/topology/config changes. |
 | `EDGE_CLIP:<pct>` | Wideband stitch edge clip. |
 
@@ -500,6 +504,60 @@ The `pseudospectrum` already reflects `MUSIC_SIGNAL_SOURCES`, `ULA_MODE`, and
 `i * resolution` degrees in world frame), and ULA forward/backward truncation
 zeroes the masked half-plane (those bins arrive as `0.0`). No client-side
 correction for these settings is needed.
+
+**Educational mode's trailer** (only while `EDU_DOA:1`, only for the VFOs that
+have the extras; a reader that stops after `decimator_count` blocks never sees
+it). After the last block:
+
+| Field | Type | Notes |
+|---|---|---|
+| magic | uint32 | `0x31554445` ("EDU1") |
+| count | uint32 | VFOs following |
+
+Then, repeated `count` times:
+
+| Field | Type | Notes |
+|---|---|---|
+| id | uint32 | decimator id (its block above) |
+| n | uint32 | bins, as `num_angles` |
+| elements | uint8 | M |
+| topology | uint8 | 0 UCA (also the Wideband topology), 1 ULA, 2 custom |
+| half_plane | uint8 | 0 both, 1 forward, 2 backward (the mask in force; masked bins are `0.0`) |
+| flags | uint8 | bit 0: a 3D custom array - each azimuth is the maximum over elevation, as MUSIC's; bit 1: the channel phases follow the MEM curve; bit 2: computed from noise-source samples (no payload); bit 3: the covariance is in the EDX1 block; bit 4: a simulated signal, phase errors or gain corrections are in R (EDU_OFFSET; synthetic: not a real bearing; no payload); bit 5: the parametric estimates are in the EDX1 block; bit 6: ULA spatial smoothing - the three curves are from the smoothed R, its MUSIC is in the EDX1 block |
+| signal_dim | int8 | the signal-subspace dimension MUSIC used for this frame |
+| est_sources | int8 | the automatic estimate (`MUSIC_SIGNAL_SOURCES:0`), -1 with a set number |
+| reserved | uint16 | 0 |
+| offset | float32 | the array offset baked into the bins (degrees, counter-clockwise: -`ARRAY_OFFSET`) |
+| eigenvalues | float32 × M | of the trace-normalised covariance, largest first |
+| bartlett | float32 × n | aᴴ R a, linear |
+| capon | float32 × n | 1 / (aᴴ R⁻¹ a), linear |
+| mem | float32 × n | 1 / \|e₁ᴴ R⁻¹ a\|², e₁ = ANT0, linear |
+| phase | float32 × M | flags bit 1 only: arg R[i,0] - channel i against ANT0, degrees (−180..180; ANT0 = 0) |
+| coherence | float32 × M | flags bit 1 only: \|R[i,0]\| / √(R[i,i] R[0,0]), 0..1 |
+| expected | float32 × M | flags bit 1 only: arg(aᵢ a₀*) of the steering vector at MUSIC's peak - the phases a plane wave from MUSIC's bearing gives (degrees; NaN: none) |
+
+After the `count` entries, when some entry has bits 3, 5 or 6 set, the
+**EDX1 block** (its own block so that a reader knowing only bit 1's payload -
+every page before it - walks the entries right and stops before it):
+
+| Field | Type | Notes |
+|---|---|---|
+| magic | uint32 | `0x31584445` ("EDX1") |
+| count | uint32 | entries following |
+
+Then, repeated `count` times: uint32 id (the EDU1 entry's), uint32 bytes (the
+payload's length: skip what you don't read), then in this order, each only
+with its EDU1 flag bit:
+
+| Field | Type | Notes |
+|---|---|---|
+| covariance | float32 × 2M² | bit 3: MUSIC's R (forward-backward averaged, trace-normalised, time-averaged), row-major, re then im per entry |
+| estimates | u8 count, 3 × u8 0, then 12 bytes each | bit 5: u8 method (1 ESPRIT, 2 Root-MUSIC, 3 UCA-ESPRIT), u8 source, u8 flags (1 visible, 2 mirror, 4 biased, 8 alias), u8 0, float32 azimuth (as type 3's), float32 quality; at most 32 |
+| smoothed MUSIC | u8 L, 3 × u8 0, float32 × n | bit 6: ULA spatial smoothing with L-element subarrays: MUSIC from the smoothed R |
+
+All three come from the same R, eigendecomposition and steering vectors as
+this frame's `pseudospectrum`, with the same half-plane mask and offset;
+normalise each to its own peak to compare them (`docs/dev/educational-doa.md`).
 
 ---
 

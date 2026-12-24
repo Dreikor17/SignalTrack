@@ -331,6 +331,12 @@ struct CorrelationResult {
     bool phases_measured = false;
     uint64_t data_sequence = 0;
     PhaseCompensatorState phase_state = PhaseCompensatorState::WAITING_FOR_LAG_COMPLETION;
+    // Manual calibration with the FFT graphs off: the lags alone, measured
+    // ~5.5 times a second on the newest set (correlation.cpp) for the
+    // status's channel_lag; monitor_ns = steady_clock ns of that reading (0:
+    // none). Nothing calibrates on them (the lag machines read `lags`).
+    std::map<int, float> monitor_lags;
+    int64_t monitor_ns = 0;
 
     CorrelationResult() = default;  // Use default constructor
     void initialize();  // Domain-specific initialization moved to correlation module
@@ -520,6 +526,11 @@ struct WidebandConfig {
 extern std::atomic<uint64_t> current_frequency;
 extern std::atomic<int> current_gain;
 extern std::atomic<bool> bias_tee_enabled;
+// set_bias_tee_all_devices() is switching the noise source ON (set before the
+// GPIO writes, cleared once bias_tee_enabled says so): the sample drain stamps
+// every set it collects meanwhile as a noise set (the 8091 header's noise flag
+// must never be 0 on a set holding noise-source samples). Nothing else reads it.
+extern std::atomic<bool> noise_switching_on;
 // Per-port antenna bias tee state, bit N = channel N (GPIO N+1 on the
 // channel-0 chip; GPIO0 is the noise source). Persisted across restarts.
 extern std::atomic<uint32_t> antenna_bias_tee_mask;

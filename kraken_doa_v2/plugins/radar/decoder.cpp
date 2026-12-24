@@ -2,7 +2,8 @@
 // (L-band primary surveillance radars - airport / en-route ATC, 1215-1400 MHz -
 // and any other pulsed radar the receiver can tune to: UHF wind profilers,
 // 1.3 GHz profilers ...). No protocol, no content: what a radar's signal
-// says about the radar itself, as an ELINT receiver would measure it.
+// says about the radar itself, for spectrum management and interference
+// hunting (what occupies a band, which radar interferes with a service).
 //
 //   pulses   pulse.cpp: |x|^2 against the noise floor, leading edge, width,
 //            level, clipping, centre frequency, linear FM (chirp) rate
@@ -1139,12 +1140,9 @@ KRAKEN_PLUGIN(RadarDecoder,
               {.id = "radar",
                .name = "Pulse radar (L-band ATC / surveillance)",
                .category = "Aviation",
-               .description = "Pulsed radars in the 2.4 MHz the tuner receives - airport and en-route surveillance radars "
-                              "(1215-1400 MHz), wind profilers and other pulse radars: each radar's pulses (width, "
-                              "frequency, linear FM chirp), PRF and PRI pattern (stagger, blocks, jitter, switching PRI "
-                              "sets), antenna scan period and beam width. Tune the receiver to the radar (the VFO sits on "
-                              "the tuner's centre with the full bandwidth). Every radar gets its own DoA from its main-beam "
-                              "pulses in the 🗺 Map's 📡 DF panel",
+               .description = "Pulsed radars in the 2.4 MHz band (airport, en-route, wind profilers): pulse "
+                              "width, PRF, scan period, beam width, and a DoA per radar. Tune the receiver to the"
+                              " radar",
                .version = "1.0",
                .sample_rate = 2400000,
                .min_vfo_rate = 2400000,

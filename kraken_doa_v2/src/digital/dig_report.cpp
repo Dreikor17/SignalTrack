@@ -42,6 +42,7 @@ std::string renamed_plugin(const std::string& id) {
     if (id == "sfn") return "dtv";            // SFN Separation -> Digital TV (2026-10)
     if (id == "ctcss") return "analog_id";    // CTCSS / DCS -> Analog FM IDs (2026-10-22)
     if (id == "pocsag") return "pagers";      // POCSAG -> Pagers (POCSAG + FLEX, 2026-10-23)
+    if (id == "gps") return "gnss";           // GPS L1 C/A -> GNSS, every constellation (2026-10)
     return id;
 }
 
@@ -244,6 +245,44 @@ std::string Report::choices_json() const {
         for (size_t i = 0; i < list.size(); i++)
             o += std::string(i ? "," : "") + "[\"" + json_escape(list[i].first) + "\",\"" + json_escape(list[i].second) + "\"]";
         o += "]";
+    }
+    return o + "}";
+}
+
+void Report::opt_state_set(const std::string& plugin, const std::string& key, const std::string& state, const std::string& badge,
+                           const std::string& note) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string k = plugin + "." + key;
+    if (state.empty() && badge.empty() && note.empty()) opt_state_.erase(k);
+    else opt_state_[k] = {state, badge, note};
+}
+
+void Report::opt_state_clear(const std::string& plugin) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string pre = plugin + ".";
+    for (auto it = opt_state_.lower_bound(pre); it != opt_state_.end() && it->first.compare(0, pre.size(), pre) == 0;)
+        it = opt_state_.erase(it);
+}
+
+void Report::opt_state_clear_all() {
+    std::lock_guard<std::mutex> lk(mu_);
+    opt_state_.clear();
+}
+
+std::string Report::opt_state_json() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::string o = "{";
+    bool first = true;
+    for (const auto& [k, s] : opt_state_) {
+        o += std::string(first ? "" : ",") + "\"" + json_escape(k) + "\":{";
+        first = false;
+        bool f = true;
+        for (const auto& [name, val] : {std::pair<const char*, const std::string*>{"state", &s.state}, {"badge", &s.badge}, {"note", &s.note}}) {
+            if (val->empty()) continue;
+            o += std::string(f ? "" : ",") + "\"" + name + "\":\"" + json_escape(*val) + "\"";
+            f = false;
+        }
+        o += "}";
     }
     return o + "}";
 }

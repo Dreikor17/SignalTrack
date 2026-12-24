@@ -21,10 +21,25 @@ extern BufferPool<std::vector<ComplexBuffer>> l2_buffer_pool;
 
 // L2-raw staging queue (#4): aligned raw sample sets handed from the drain to
 // the conversion worker. Inner SampleBuffers are owned by per-device sample_pools.
-extern moodycamel::BlockingConcurrentQueue<std::vector<SampleBuffer>> l2_raw_buffer;
+// `seq` numbers every set the drain hands off (+1 per set, never reused): a
+// hole in it at the worker is sets that never went out (dropped at the L2-raw
+// cap, or emptied by a downstream flush), which the 8091 header tells
+// (conversion_worker, TcpDataServer::broadcast_data).
+struct RawSet {
+    std::vector<SampleBuffer> ch;   // element i = devices[i]'s buffer
+    uint64_t seq = 0;
+    // the noise source may have been on while these samples were taken: the
+    // 8091 header's noise flag for this set (stamped by the drain, see
+    // NoiseStamp in sdr_pipeline.cpp) - never 0 on a set holding noise samples
+    bool noise = true;
+};
+extern moodycamel::BlockingConcurrentQueue<RawSet> l2_raw_buffer;
 extern std::atomic<size_t> l2_raw_buffer_size;
 extern BufferPool<std::vector<SampleBuffer>> l2_raw_buffer_pool;
 extern std::atomic<size_t> l2_raw_cap;  // C5: runtime L2-raw depth cap (tighter during calibration)
+// Whole aligned sets dropped at the L2-raw cap since startup (the conversion
+// worker fell behind): 8092 status / web STATE `raw_sets_dropped`
+extern std::atomic<uint64_t> l2_raw_dropped_sets;
 
 // Settings the conversion reads ONCE per aligned set (conversion_worker), so
 // every channel of a set is converted the same way: read per channel, a set
@@ -72,6 +87,12 @@ void clear_l2_buffer_quiet();
 // stream lost the same packet round and the sets are paired again (false: it
 // flushed anyway after four packet periods, a channel may have slipped)
 bool clear_l1_buffer_paired();
+// The lags were scrambled far (lag_shift.cpp: the streams more than a quarter
+// packet apart, their pairing known good): packet rounds overlap in time, no
+// quiet point may exist and a flush by arrival could slip a channel by a
+// packet. While set, an L1 flush drops the same number of packets from every
+// device instead (whole aligned sets; up to a packet or two stays queued).
+extern std::atomic<bool> l1_keep_pairing;
 // L1 flushes since startup that found no quiet point between packet rounds
 // (flushed anyway: a channel may have slipped by a whole packet)
 uint32_t l1_unquiet_flushes();
@@ -102,6 +123,12 @@ void sweep_gate_reset_diagnostics();
 // every gate ever filed - pending, in flight or stale - so the re-pairing
 // flush after it is the last thing to touch the pairing
 void sweep_gates_quiesce();
+// sweep_state.valid_sets once no set is between its 8091 header and its
+// count (the conversion worker builds the one and makes the other under
+// l2_flush_mutex): a dwell without a retune (no flag, no flush) starts its
+// count from here, after the round's counter step, so every set it counts
+// carries the new counter
+uint32_t sweep_valid_sets_barrier();
 
 // Coherence-loss signalling. Cheap and callable from any thread (including the
 // alloc-free RTL callback): sets the coherence_lost flag exactly once per event,

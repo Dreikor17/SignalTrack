@@ -13,6 +13,7 @@ IQ on 8091, with JSON control on 8092, RTL-TCP on 1234 and a web UI on
 | Drag retunes (fast path), failed-retune replies | `docs/dev/drag-retunes.md` |
 | Operating modes (incl. sweep, generic RTL-SDR) | `docs/dev/operating-modes.md` |
 | Coherence-loss detection and recovery | `docs/dev/coherence-recovery.md` |
+| Manual calibration mode (`calibration_mode` manual: the user's steps, set over 8092 by kraken_doa's Educational mode; never saved) | `docs/dev/manual-calibration.md` |
 | `--kerberos`, `--kerberos_sw`, `--ext_noise`; `--wideband` | `docs/dev/kerberos-and-ext-noise.md`, `docs/dev/wideband-variant.md` |
 | FFT (pffft); the 8070 page | `docs/dev/fft-pffft.md`, `docs/dev/web-ui.md` |
 | librtlsdr fork, Windows USB; wire protocols | `../docs/dev/librtlsdr-fork.md`, `../docs/dev/windows.md`; `../gr-krakensdr_v2/docs/` |
@@ -35,7 +36,8 @@ exists. `index.html` sits in `heimdall_v2/`, read at startup by
 
 - `src/core/`: `types.hpp` (state enums, `CorrelationResult`,
   `ChannelCompensation`, `OperatingMode`), `config.hpp` (wraps `config.h`;
-  `kerberos_manual_cal_only()`, `external_noise_mode`, `generic_rtlsdr()`),
+  `kerberos_manual_cal_only()`, `manual_cal_only()`, `external_noise_mode`,
+  `generic_rtlsdr()`),
   `buffer_pool.hpp`, `atomic_complex.hpp`, `logging.hpp` (`LOG_I/W/E`),
   `utils` (`set_thread_realtime()`), the copies shared with kraken_doa.
 - `src/sdr/`: `sdr_device.cpp` (L1, RTL callback), `sdr_init.cpp`
@@ -46,7 +48,9 @@ exists. `index.html` sits in `heimdall_v2/`, read at startup by
   `downconverter.cpp`, `kerberos_gpio.cpp`, `sweep.cpp`.
 - `src/dsp/`: `fft_plan.cpp`, `correlation.cpp` (`process_correlations()`),
   `compensation.cpp` (lag / phase state machines, coherence watchdog,
-  `recover_coherence()`, calibration hold, KerberosSDR states).
+  `recover_coherence()`, calibration hold), `manual_calibration.cpp` (the
+  manual calibration mode's steps and gates; the KerberosSDR / manual
+  uncalibrated state).
 - `src/net/`: `tcp_data_server.cpp` (8091), `tcp_control_server.cpp`
   (8092, `handle_command()`, status JSON at 2 Hz), `rtl_tcp_server.cpp`.
   `src/web/web_server.cpp`: 8070.
@@ -61,7 +65,9 @@ servers; the uWS loop on the main thread.
 
 Coherence
 - The N-th sample set from every dongle is the same instant. Drop only
-  whole aligned sets (at L2-raw), never one device's buffer. When the
+  whole aligned sets (at L2-raw), never one device's buffer. Every set
+  handed to the worker keeps its `RawSet::seq`: a hole in it is what the
+  8091 header tells clients (`phase_state` bits 16-31). When the
   callback or drain can't keep up, call `signal_coherence_lost()` and let
   the watchdog recover. Exception: sweep mode's gate drops per dongle;
   leaving sweep re-pairs with `clear_l1_buffer_paired()`.
@@ -94,7 +100,12 @@ Calibration
   `finish_fast_retunes()` hook in there). An entry point that skips it
   (noise already on) must call `finish_fast_retunes()` itself.
 - "Calibration stands down" is `operating_mode != COHERENT`.
-  `kerberos_manual_cal_only()` guards every automatic noise-on path.
+  `manual_cal_only()` (plain `--kerberos` or calibration mode manual)
+  guards every automatic noise-on and recalibration path; a new automatic
+  calibration trigger must test it. In manual mode the lag servo and the
+  phase machine advance only inside a user's step (the gates in
+  `manual_calibration.hpp`), also with the noise source and FFT on
+  (`docs/dev/manual-calibration.md`).
 - Generic RTL-SDR mode (`generic_rtlsdr()`, chosen once at startup):
   INDEPENDENT before any thread starts, no coherent mode or calibration, NO
   GPIO write ever - a new noise-source, GPIO or calibration path must check
@@ -113,7 +124,7 @@ Calibration
   reasons; don't bring them back.
 - The compensation vector belongs to the per-bin EQ it was measured with
   (`per_bin_cal`, `fold_after_eq`): turning the EQ off recalibrates, and a
-  path that drops the EQ must recalibrate or mark `--kerberos` STALE -
+  path that drops the EQ must recalibrate or mark the manual calibration STALE -
   except restoring the same taps at the same tuning.
 
 Hardware and replies
@@ -129,7 +140,8 @@ Hardware and replies
   written, recalibrate".
 - 8092: `TCP_NODELAY`, hangs up on HTTP; only `get_status` and
   `set_station_identity` are answered during an element-count change.
-  Commands match by substring, except `set_station_identity` (parsed as
+  Commands match by substring on the compacted command (`compact_json`:
+  whitespace outside strings removed, so `"mode": "coherent"` works), except `set_station_identity` (parsed as
   JSON first: its callsign is free text) - dispatch any new free-text
   command the same way. 8091 / 1234 keep Nagle.
 - Downconverter HID reports are exactly 17 bytes with a leading 0
@@ -141,7 +153,13 @@ Hardware and replies
   frequency / gain stored only once the tuner took it; flag cleared only
   after the gate (`sweep_gate_l1`) and the downstream flush. Hop flushes are
   never coherence losses; tuners are finished (`rtlsdr_finish_tune`) and
-  back at the common gain before calibration or leaving the mode. Details:
+  back at the common gain before calibration or leaving the mode. The
+  guarantee does NOT promise contiguity across packets: a hop's flush and
+  gate drop samples of every channel, also of a tuner that stays, and a
+  hop shorter than a packet sends no flagged packet - a client that needs
+  contiguous samples also watches `frequency_change_counter`. A client's
+  look (`set_sweep_look`: Signal ID's 0.5 s snapshot) only lengthens ONE
+  dwell of one round, one request at a time, never saved. Details:
   `docs/dev/operating-modes.md`.
 - Don't add a USB control read of 3, 7, 11 ... bytes while streaming (it
   made the RTL2832U drop 2 samples; `RTLSDR_NO_STREAM_SLIP`).
@@ -151,7 +169,7 @@ Persistence (`heimdall_settings.conf`)
   the dongles open; scanner and sweep hops are not saved. Also saved: the
   operating mode and per-tuner tuning (`settings::note_mode`), the sweep
   plan (`settings::note_sweep`, not run / pause), the station identity
-  (`station_callsign` / `station_color`), and an element count only when
+  (`station_callsign` / `station_color`) and an element count only when
   chosen at runtime (`persisted_num_elements`, never from `-n` /
   `--kerberos`).
 

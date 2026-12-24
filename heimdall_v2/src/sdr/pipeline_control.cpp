@@ -6,7 +6,9 @@
 #include "../core/config.hpp"
 #include "../core/utils.hpp"
 #include "../core/settings.hpp"
+#include "../dsp/manual_calibration.hpp"
 #include "../dsp/compensation.hpp"
+#include "../dsp/lag_shift.hpp"
 #include "../dsp/correlation.hpp"
 #include "../net/tcp_data_server.hpp"
 #include "../net/rtl_tcp_server.hpp"
@@ -419,6 +421,9 @@ bool reconfigure_num_elements(int new_n, std::string& err) {
         err = "a reconfiguration is already in progress";
         return false;
     }
+    // A running lag shift stops before the handles are closed (registers 0)
+    lag_shift_cancel("element-count change");
+    lag_shift_note_synced();   // (reopened: new raw lags)
 
     if (pipeline_down) {
         std::cerr << "Reconfiguring: devices are closed after a failed reconfiguration - reopening "
@@ -520,12 +525,12 @@ bool reconfigure_num_elements(int new_n, std::string& err) {
     // through the coherence-recovery path (noise source on, lag+phase from
     // scratch). Clear any coherence event latched during the teardown first
     // so the watchdog runs a single recovery.
-    // --kerberos: an automatic noise-cal is never allowed (antennas are
-    // connected) - park in the uncalibrated idle state instead; the user
-    // recalibrates manually with the antennas disconnected.
+    // Manual calibration (--kerberos: an automatic noise-cal is never allowed,
+    // antennas are connected; calibration mode manual): park in the
+    // uncalibrated idle state instead; the user recalibrates.
     coherence_lost.store(false, std::memory_order_release);
-    if (kerberos_manual_cal_only()) {
-        kerberos_enter_uncalibrated("element count changed");
+    if (manual_cal_only()) {
+        manual_enter_uncalibrated("element count changed", true);  // reopened: the noise source is off
     } else {
         force_recalibration.store(true, std::memory_order_release);
     }

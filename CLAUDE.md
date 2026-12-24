@@ -16,6 +16,7 @@ disagree with the code, the code wins.
 | kraken_doa: rules, command path, testing, the feature topic index | `kraken_doa_v2/CLAUDE.md`, then `kraken_doa_v2/docs/dev/<topic>.md` |
 | Decoder plugins (writing, testing, licensing) | `kraken_doa_v2/plugins/SDK.md`, `kraken_doa_v2/plugins/<id>/README.md` |
 | run.sh / install.sh, Docker, logging, network checks, git secret guards | `docs/dev/run-and-deploy.md` |
+| SD card image, Windows package, GitHub releases | `docs/dev/release.md`, `pi-image/README.md` |
 | Windows port; the librtlsdr fork | `docs/dev/windows.md`, `docs/dev/librtlsdr-fork.md` |
 | macOS port; compiler flags | `docs/dev/macos.md`, `docs/dev/compiler-flags.md` |
 | Licences, audits, clean-room rewrites, contribution terms | `docs/dev/licensing.md`, `LICENSE`, `CONTRIBUTING.md` |
@@ -35,6 +36,7 @@ kraken_doa_v2/    client: spectrum, VFOs, audio, DoA, decoders, map, recorder, A
 gr-krakensdr_v2/  GNU Radio source for heimdall's stream
 librtlsdr/        krakenrf/librtlsdr checkout (gitignored; built by make / install.sh)
 windows/          MSYS2 setup, build.sh, package.sh, krakensdr.cpp (the launcher)
+pi-image/         SD card image for the Pi 4 / 5 (pi-gen stage)
 docker/ scripts/ .githooks/ .github/   install.sh run.sh Dockerfile docker-compose.yml
 ```
 
@@ -52,11 +54,14 @@ make -C kraken_doa_v2/plugins PLUGIN=<id>
 build_windows.bat   run.bat   windows/package.sh
 ```
 
-- At most `-j3` on a Pi (more can crash it).
+- At most `-j3` on a Pi (more can crash it). install.sh / run.sh's
+  autobuild default to cores - 1, capped by RAM (so 1-3 on a Pi); on a PC
+  use `make -j$(($(nproc)-1))`. Plugins compile one object per `.cpp`.
 - Web UIs need no rebuild: kraken_doa reads its page per request (refresh);
   heimdall reads `index.html` at startup (restart heimdall).
 - Builds use `-march=native` / `-mcpu=native`: build on the machine that
-  runs it (a Pi 5 build dies on a Pi 4). Flags stamps (`build/.flags`,
+  runs it (a Pi 5 build dies on a Pi 4; an untracked `.kraken_cpu` names
+  another aarch64 CPU, for the SD card image). Flags stamps (`build/.flags`,
   `obj/.flags`, `plugins/lib/build/.flags`) rebuild on a flags change.
 - Bring-up: heimdall reaches CONVERGED ~25-30 s after start (UI
   http://localhost:8070), then kraken_doa serves https://localhost:8080.
@@ -115,18 +120,23 @@ loop thread only; from other threads post with `loop->defer`.
 
 **8091 phase-state field**: low byte = calibration state; flags above it
 (0x100 KerberosSDR manual, 0x200 calibration stale, 0x400 wideband scan,
-0x800 independent, 0x1000 generic RTL-SDRs, 0x2000 sweep - sent with 0x800).
-Every consumer masks the low byte.
+0x800 independent, 0x1000 generic RTL-SDRs, 0x2000 sweep - sent with 0x800,
+0x4000 manual calibration mode - never with 0x100); bits 16-31 = whole sets
+missing right before this packet (L2-raw drops, flushes, a slow client; told
+once). Every consumer masks the low byte.
 
 ## Modes and hardware variants
 
 - **Operating modes**: coherent (calibration, DoA, beamforming), wideband
   scan (tuners side by side, one stitched spectrum), independent (each tuner
   its own frequency / gain / pane, no calibration), sweep (tuners hop a
-  range: one wide spectrum, nothing demodulated; gain by region;
+  range: one wide spectrum, nothing demodulated; gain by region; Signal ID
+  looks by 0.5 s holds of one round, `set_sweep_look`;
   `kraken_doa_v2/docs/dev/sweep-mode.md` holds the wire contract). The
   client follows heimdall's mode from the header flags and parks DoA outside
-  coherent mode.
+  coherent mode. kraken_doa's **Educational** mode is not a heimdall mode:
+  Coherent with the receiver's `EDU_DOA` on, the page reduced to the array
+  and DoA (`kraken_doa_v2/docs/dev/educational-doa.md`).
 - **`--wideband` / `-w`** (Wideband downconverter): tuners stay at the
   1268 MHz IF, a retune reprograms the shared moRFeus LO
   (`wideband_retune_rf()`); user-facing frequency is always the true RF,
@@ -137,6 +147,13 @@ Every consumer masks the low byte.
   only the web UI's Full Recalibration; a retune marks calibration STALE.
   **`--kerberos_sw`**: antenna switches on Pi GPIO 23/24 restore automatic
   calibration (falls back to manual).
+- **Manual calibration mode** (`calibration_mode` manual; any KrakenSDR
+  variant; never saved - heimdall starts automatic): the same
+  no-automatic-calibration rules, the user runs each step (noise source,
+  sample sync, phase, apply / clear) over 8092 - from kraken_doa's
+  Educational mode (the Calibration lab; leaving the mode returns heimdall
+  to auto), 8070 has no manual controls; `manual_cal_only()` is the guard
+  (`heimdall_v2/docs/dev/manual-calibration.md`).
 - **`--ext_noise`**: an add-on array's noise source on the CH0 bias tee
   (GPIO1) replaces GPIO0; refused with `--wideband` / `--kerberos*`.
 - **Generic RTL-SDRs** (fewer than 2 KrakenSDR / KerberosSDR serials, no
@@ -212,8 +229,10 @@ Every consumer masks the low byte.
   app's `THIRD_PARTY_NOTICES.md`; a compiled-in dependency also goes into
   `scripts/collect-licenses.sh`.
 - `heimdall_v2/`, `gr-krakensdr_v2/`: GPL-3.0-or-later. `plugins/sdk/`,
-  `win/`, root scripts, `docker/`, `windows/`, `scripts/`, `.githooks/`,
-  `.github/`: MIT.
+  `win/`, root scripts, `docker/`, `windows/`, `pi-image/`, `scripts/`, `.githooks/`,
+  `.github/`: MIT. `kraken_doa_v2/web_vendor/`: third-party files, each
+  under its own licence (and everything bundled in them: rows + texts in
+  `THIRD_PARTY_NOTICES.md`).
 - Pull requests tick the contribution-terms sentence; it is identical in
   `.github/PULL_REQUEST_TEMPLATE.md`, `CONTRIBUTING.md` and
   `.github/workflows/contribution-terms.yml` (runs on
@@ -233,6 +252,14 @@ Every consumer masks the low byte.
   stale-process sweep): give it its own `TMUX_SESSION` and stub out
   `stop_stale`. It also autobuilds with a page on 8070 / 8080:
   `NO_AUTOBUILD=1`, or `BUILD_PAGE_HTTP_PORT` / `_HTTPS_PORT`.
+
+### Waiting for long runs
+- Every wakeup re-sends the whole context, so wait in one foreground
+  command capped near the Bash limit (600 s) that checks every few seconds
+  and returns as soon as the run ends or its process dies:
+  `timeout 590 bash -c "while kill -0 $PID 2>/dev/null && ! grep -qs '== done' $LOG; do sleep 5; done"`.
+  Repeat it until the run is done. Never a bare `sleep N`, and no
+  2-3 minute caps.
 
 ## Dependencies
 

@@ -6,7 +6,9 @@
 #include "sweep.hpp"
 #include "pipeline_control.hpp"   // reconfig_in_progress
 #include "../core/config.hpp"
+#include "../dsp/manual_calibration.hpp"
 #include "../dsp/compensation.hpp"
+#include "../dsp/lag_shift.hpp"
 #include "../core/settings.hpp"
 #include "../core/logging.hpp"
 #include "../core/forward_comp.hpp"
@@ -80,10 +82,10 @@ static int64_t steady_now_ns() {
 }
 
 // begin_retune_cooldown's early returns: only a coherent retune that runs the
-// normal cooldown -> recalibration (not --kerberos manual mode, a discrete
+// normal cooldown -> recalibration (not manual calibration, a discrete
 // scan or a recovery) - and no downconverter (the tuners stay at the IF)
 static bool fast_retune_allowed() {
-    return operating_mode.load() == OperatingMode::COHERENT && !kerberos_manual_cal_only() &&
+    return operating_mode.load() == OperatingMode::COHERENT && !manual_cal_only() &&
            !discrete_scanner.enabled.load() && !recovery_in_progress.load(std::memory_order_acquire) &&
            !downconverter.enabled.load();
 }
@@ -185,7 +187,8 @@ static std::string usb_open_hint(int libusb_rc) {
     switch (libusb_rc) {
         case -12:  // LIBUSB_ERROR_NOT_SUPPORTED
             return "no WinUSB driver - install it with Zadig (https://zadig.akeo.ie: Options > List All "
-                   "Devices, then 'Bulk-In, Interface (Interface 0)' of each RTL2832U, USB ID 0BDA 2838)";
+                   "Devices, then 'Bulk-In, Interface (Interface 0)' of one RTL2832U, USB ID 0BDA 2838 - "
+                   "once covers them all)";
         case -3:   // LIBUSB_ERROR_ACCESS
             return "busy - opened by another program (SDR#, rtl_tcp, another heimdall)";
         case -4:   // LIBUSB_ERROR_NO_DEVICE
@@ -293,8 +296,8 @@ static bool init_generic_rtlsdr_devices(std::vector<std::unique_ptr<SDRDevice>>&
                   << " RTL-SDR(s) on USB could be opened. Cannot proceed." << std::endl;
 #ifdef _WIN32
         std::cerr << "On Windows every dongle needs the WinUSB driver (Zadig, https://zadig.akeo.ie - "
-                     "'Bulk-In, Interface (Interface 0)' of each RTL2832U, USB ID 0BDA 2838; a KrakenSDR's "
-                     "dongles too) and must not be open in another program." << std::endl;
+                     "'Bulk-In, Interface (Interface 0)' of one RTL2832U, USB ID 0BDA 2838 - once covers all with that ID, "
+                     "a KrakenSDR's dongles too) and must not be open in another program." << std::endl;
 #endif
         return false;
     }
@@ -453,6 +456,7 @@ bool init_rtlsdr_device(SDRDevice* sdr) {
 
     check(rtlsdr_set_dithering(sdr->dev, 0), "disabling dithering", false);
     check(rtlsdr_set_sample_rate(sdr->dev, SAMPLE_RATE), "setting the sample rate", true);
+    sdr->sample_corr.store(0.0f, std::memory_order_relaxed);   // the rate set resets the sample-clock register
     // Wideband variant: every tuner is parked at the IF for good - the RF is
     // reached by programming the downconverter LO (current_frequency stays the
     // user-facing RF). Normal variant: tuners follow the RF directly.
@@ -485,7 +489,7 @@ bool init_rtlsdr_device(SDRDevice* sdr) {
         // nothing
     } else if (external_noise_mode.load(std::memory_order_relaxed))
         check(rtlsdr_set_bias_tee(sdr->dev, 0), "disabling the internal noise source", false);
-    else if (!kerberos_manual_cal_only())
+    else if (!manual_cal_only())
         check(rtlsdr_set_bias_tee(sdr->dev, 1), "enabling the noise source", false);
 #endif
 
@@ -588,8 +592,8 @@ bool open_active_devices(std::vector<std::unique_ptr<SDRDevice>>& devices) {
         // Windows: a dongle without the WinUSB driver, or held by another
         // program, is listed without its serial (the "Device N" lines above)
         std::cerr << "On Windows every dongle of the array needs the WinUSB driver (Zadig, "
-                     "https://zadig.akeo.ie - 'Bulk-In, Interface (Interface 0)' of each RTL2832U, "
-                     "USB ID 0BDA 2838) and must not be open in another program." << std::endl;
+                     "https://zadig.akeo.ie - 'Bulk-In, Interface (Interface 0)' of one RTL2832U, "
+                     "USB ID 0BDA 2838: once covers them all) and must not be open in another program." << std::endl;
 #endif
         return false;
     }
@@ -615,9 +619,10 @@ bool open_active_devices(std::vector<std::unique_ptr<SDRDevice>>& devices) {
     // Startup calibration runs with the noise source on (GPIO0 was set per
     // device in init_rtlsdr_device); on the Wideband variant the RF path
     // switches must also route it to the tuners, and on --kerberos_sw the
-    // CKOVAL switches must disconnect the antennas. In manual --kerberos
-    // mode the noise stayed off (see init_rtlsdr_device) so neither applies.
-    if (all_success && !kerberos_manual_cal_only()) {
+    // CKOVAL switches must disconnect the antennas. With manual calibration
+    // (--kerberos, calibration_mode manual) the noise stayed off (see
+    // init_rtlsdr_device) so neither applies.
+    if (all_success && !manual_cal_only()) {
         wideband_set_noise_path(true, devices);
         kerberos_gpio_set_noise_path(true);
         if (external_noise_mode.load(std::memory_order_relaxed)) {
@@ -757,6 +762,10 @@ void set_bias_tee_all_devices(bool enable, const std::vector<std::unique_ptr<SDR
     // first - normally the coherence watchdog did that already. Outside
     // ENABLE_BIAS_TEE too: the calibration runs without GPIO control as well.
     if (enable) finish_fast_retunes(devices, "noise source on", false);
+    // the 8091 noise flag rises BEFORE the first noise sample can be taken
+    // (the drain stamps sets with it; bias_tee_enabled is only stored after the
+    // writes below - calibration keeps reading that, unchanged)
+    if (enable) noise_switching_on.store(true);
 #if ENABLE_BIAS_TEE
     // --ext_noise: the KrakenSDR's own noise source (GPIO0) stays OFF - the
     // add-on array's noise source, on the CH0 bias tee, is switched instead
@@ -794,6 +803,7 @@ void set_bias_tee_all_devices(bool enable, const std::vector<std::unique_ptr<SDR
     // switch GPIOs were claimed at startup.
     kerberos_gpio_set_noise_path(enable);
     bias_tee_enabled = enable;
+    noise_switching_on.store(false);
     // Anchor the phase-cal settle gate to the moment the noise source comes ON. Only on
     // ENABLE: a retune turns it on just before measuring, so the gate then waits out the
     // in-flight pre-noise USB samples and the tuner AGC ramp. Startup turns the bias tee on per-device in
@@ -811,6 +821,7 @@ void set_bias_tee_all_devices(bool enable, const std::vector<std::unique_ptr<SDR
     // recalibration after startup stalled until the 120 s abort
     std::cout << "Bias Tee: Control disabled in config" << std::endl;
     bias_tee_enabled = enable;
+    noise_switching_on.store(false);
 #endif
 }
 
@@ -1160,23 +1171,30 @@ void handle_settings_change() {
     // Discrete scanner hopping: a calibration can't converge across hops and
     // would inject the noise source into the scanned data - recalibrate once
     // the scan stops (begin_retune_cooldown has the same rule).
-    if (discrete_scanner.enabled.load() && !kerberos_manual_cal_only()) {
+    if (discrete_scanner.enabled.load() && !manual_cal_only()) {
         scanner_cal_deferred.store(true, std::memory_order_release);
         std::cout << "System: settings changed during a discrete scan - recalibration deferred" << std::endl;
         return;
     }
 
-    // --kerberos: a settings change may not trigger the noise-source phase
-    // recal (antennas are connected). Keep the current compensation applied -
-    // approximately valid for small changes - and mark it STALE so both UIs
-    // warn the user to recalibrate manually.
-    if (kerberos_manual_cal_only()) {
+    // Manual calibration (--kerberos: antennas are connected; or calibration
+    // mode manual): a settings change does not trigger the noise-source phase
+    // recal. Keep the current compensation applied - approximately valid for
+    // small changes - and mark it STALE so both UIs warn the user to
+    // recalibrate manually.
+    if (manual_cal_only()) {
+        lag_shift_cancel("settings changed");   // (as begin_retune_cooldown: the 8070 gain / EQ path)
+        manual_cal_note_settings_changed();
         if (get_phase_compensation_state() == PhaseCompensatorState::CONVERGED) {
-            kerberos_cal_stale.store(true, std::memory_order_release);
-            std::cerr << "KerberosSDR: settings changed - calibration is STALE. "
-                         "Disconnect antennas and press Recalibrate." << std::endl;
+            manual_cal_stale.store(true, std::memory_order_release);
+            if (kerberos_manual_cal_only())
+                std::cerr << "KerberosSDR: settings changed - calibration is STALE. "
+                             "Disconnect antennas and press Recalibrate." << std::endl;
+            else
+                std::cerr << "Manual calibration: settings changed - calibration is STALE "
+                             "(run the phase step or the full step)" << std::endl;
         }
-        recovery_settings_changed("Settings change");  // a manual recal running
+        recovery_settings_changed("Settings change");  // a manual recal / step running
         return;
     }
 
@@ -1391,8 +1409,10 @@ static bool return_to_coherent_locked(const std::vector<std::unique_ptr<SDRDevic
     // here - the antennas are connected. Put back the calibration from
     // before the scan (marked STALE if the frequency moved or the per-bin
     // equalizer was dropped), or return to the uncalibrated idle state.
-    // This used to fall through to the automatic recal below.
-    if (kerberos_manual_cal_only()) {
+    // This used to fall through to the automatic recal below. Manual
+    // calibration mode follows the same rules (no automatic calibration).
+    if (manual_cal_only()) {
+        const char* who = kerberos_manual_cal_only() ? "KerberosSDR" : "Manual calibration";
         if (wb_entry_converged && phase_compensation) {
             // (the tuners were retuned / their gain changed while away: the
             // sweep's hops, the scan's spread, an independent tuner - a PLL
@@ -1421,18 +1441,22 @@ static bool return_to_coherent_locked(const std::vector<std::unique_ptr<SDRDevic
                 }
             }
             if (moved || eq_lost) {
-                kerberos_cal_stale.store(true, std::memory_order_release);
-                std::cerr << "KerberosSDR: " << leaving_mode_name << " mode ended - calibration restored but STALE "
-                             "(tuners retuned, frequency or per-bin EQ changed). Disconnect antennas and press "
-                             "Recalibrate." << std::endl;
+                manual_cal_stale.store(true, std::memory_order_release);
+                manual_cal_note_settings_changed();
+                std::cerr << who << ": " << leaving_mode_name << " mode ended - calibration restored but STALE "
+                             "(tuners retuned, frequency or per-bin EQ changed). "
+                          << (kerberos_manual_cal_only() ? "Disconnect antennas and press Recalibrate."
+                                                         : "Run the phase step or the full step.")
+                          << std::endl;
             } else {
-                std::cout << "KerberosSDR: " << leaving_mode_name << " mode ended - manual calibration restored"
+                std::cout << who << ": " << leaving_mode_name << " mode ended - manual calibration restored"
                           << std::endl;
             }
         } else {
-            kerberos_enter_uncalibrated("non-coherent mode ended");
+            manual_enter_uncalibrated("non-coherent mode ended");
         }
-        std::cout << "Mode: Returned to coherent mode (no automatic calibration: --kerberos)" << std::endl;
+        std::cout << "Mode: Returned to coherent mode (no automatic calibration: "
+                  << (kerberos_manual_cal_only() ? "--kerberos" : "calibration mode manual") << ")" << std::endl;
         return true;
     }
 
@@ -1549,6 +1573,8 @@ bool set_operating_mode(OperatingMode target, const std::vector<std::unique_ptr<
                                                                                                 : "wideband scan";
 
     if (cur == OperatingMode::COHERENT) {
+        lag_shift_cancel("coherent mode was left");   // a running lag shift: registers back to 0
+        l1_keep_pairing.store(false, std::memory_order_release);   // (coming back re-pairs the streams)
         // No calibration in any target mode. The tuners all sit at
         // current_frequency until told otherwise.
         for (int i = 0; i < NUM_DEVICES; i++) {
@@ -1610,11 +1636,14 @@ bool set_operating_mode(OperatingMode target, const std::vector<std::unique_ptr<
         return_to_coherent_locked(devices);
         if (!repaired) {
             signal_coherence_lost("sweep mode exit: no quiet point to re-pair the streams");
-        } else if (lags_unknown && !kerberos_manual_cal_only()) {
+        } else if (lags_unknown && manual_calibration_mode()) {
+            std::cerr << "Manual calibration: tuners retuned " << (after_sweep ? "by the sweep" : "unequally often")
+                      << " - the lags may have moved: run the full step" << std::endl;
+        } else if (lags_unknown && !manual_cal_only()) {
             std::cout << "Mode: tuners retuned " << (after_sweep ? "by the sweep" : "unequally often")
                       << " - full recalibration (every channel's lag, then the phase)" << std::endl;
             force_recalibration.store(true, std::memory_order_release);
-        } else if (unequal && !kerberos_manual_cal_only()) {
+        } else if (unequal && !manual_cal_only()) {
             std::cout << "Mode: tuners retuned " << (after_sweep ? "by the sweep" : "unequally often")
                       << " - the library keeps the streams in step: phase recalibration" << std::endl;
         }

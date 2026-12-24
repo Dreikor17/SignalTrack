@@ -48,9 +48,11 @@ plugins/
 ├── ism/                  ISM band devices (433 MHz etc.) in the whole 2.4 MHz: a burst detector,
 │                         each burst decimated to 240 kHz, OOK / FSK demodulator, slicers and 69
 │                         small protocol decoders; a talker packet per device; .lock_vfo
-├── radar/                pulse radars in the whole 2.4 MHz: a cheap pulse detector, PRI / scan
+├── radar/                pulse radars in the whole 2.4 MHz (spectrum management / interference
+│                         hunting): a cheap pulse detector, PRI / scan
 │                         analysis, ID separation by signature (main-beam pulses as packets)
-├── ssr1030/              1030 MHz interrogations (SSR / Mode S / TCAS): Mode S DPSK at 0.6
+├── ssr1030/              1030 MHz interrogations (SSR / Mode S / TCAS; spectrum management /
+│                         interference hunting): Mode S DPSK at 0.6
 │                         samples per chip by a sequence estimator against the receiver's
 │                         measured response; interrogators told apart by train / level / code
 ├── acars/                VHF ACARS (ARINC 618): 2400 bit/s MSK on AM, NRZI detected coherently against a
@@ -102,6 +104,16 @@ plugins/
 │                         the raw samples, pulse trains (period, modes from the collar's own rate),
 │                         region / vendor profiles (profiles.hpp), coded (Lotek / Motus-style) tags;
 │                         a packet talker per collar on its 1 kHz channel
+├── gnss/                 GNSS receiver (was gps; 2.4 MHz, one band per tuning - L1 / B1I / G1 / L5,
+│                         `fixed_freq_hz` L1 + the `band` option's Host::tune; multichannel): GPS L1
+│                         C/A + L1C, Galileo E1 (I/NAV + OSNMA), BeiDou B1I / B1C, GLONASS L1OF,
+│                         QZSS, SBAS, NavIC L5 / L1 - FFT acquisition, PLL / DLL tracking, each
+│                         system's message, a least-squares fix with a clock per system; a jamming
+│                         monitor (antenna coherence, lines, sweeps, DME; notches + power
+│                         inversion) and spoofing checks (one direction, second signals, across
+│                         systems ...); a talker per satellite by code (its de-spread covariance),
+│                         per jammer / DME station, the spoofer; a module per system (registries
+│                         in signals.hpp / navdec.hpp); Host::calibrating() for heimdall's noise bursts
 ├── rds/                  FM broadcast at the VFO's own rate: every antenna combined before the FM
 │                         discriminator (multichannel), RDS / RBDS (biphase BPSK, block sync + soft
 │                         correction, every group type), RDS2 streams, the MPX's subcarriers classified
@@ -116,7 +128,8 @@ plugins/
 │                         envelope, broadcast H/V sync recovery, interlaced raster -> a grayscale luma
 │                         PICTURE on the decoder tab's video canvas (host.video_frame; lock_vfo, the
 │                         2.4 MHz slice gives a soft ~150 px/line image). Shares plugins/lib/video_raster
-├── tempest/              screen-leakage (TEMPEST / Van Eck) reconstruction: full-band AM-magnitude,
+├── tempest/              screen-leakage (TEMPEST / Van Eck) reconstruction for EMSEC testing: full-band
+│                         AM-magnitude,
 │                         autocorrelation auto-detection of frame rate + line count snapped to VESA/CVT
 │                         modes (pixel_clock = htotal x vtotal x fps), manual overrides, heavy frame
 │                         averaging -> a PICTURE (host.video_frame); multichannel -> the source's bearing
@@ -184,7 +197,7 @@ KRAKEN_PLUGIN(MyDecoder, {.id = "mydec",
                           .map = false,                   // true: sends map points (below)
                           .manual_only = false,           // true: never runs in Auto detect
                           .fixed_freq_hz = 0,             // > 0: the frequency the VFO is tuned to
-                          .voice = false,                 // true: decodes voice - the panel offers Listen
+                          .voice = false,                 // true: decodes voice - played with Demod Digital
                           .messages = false,              // true: sends text messages (host.message)
                           .talkers = false,               // true: reports who transmits (host.talker)
                           .lock_vfo = false,              // true: the VFO stays on its tuner's centre (below)
@@ -192,7 +205,9 @@ KRAKEN_PLUGIN(MyDecoder, {.id = "mydec",
                           .multichannel = false,          // true: takes every antenna (process_multi, below)
                           .video = false,                 // true: rebuilds a picture (host.video_frame, below)
                           .squelch_hold_s = 0,            // > 0: the Digital squelch's hold (below)
-                          .trunking = false})             // true: reports a trunked system (host.grant, below)
+                          .trunking = false,              // true: reports a trunked system (host.grant, below)
+                          .gaps = false,                  // true: told of samples the host dropped (gap(), below)
+                          .presence_only = false})        // true: valid() marks presence, not checked frames (Auto detect)
 ```
 
 The fields of `kp::Info` must be given **in this order** (C++20 designated
@@ -207,7 +222,8 @@ name of your own (listed after those, by name). Without one the plugin is
 listed under `Other`, last.
 
 **Options** (`kp::Option`: key, label, default, choices, help, hidden,
-secret - a key the user enters: *Secret options and private output* below) are the
+secret - a key the user enters: *Secret options and private output* below -,
+group, advanced, when: *Option groups* below) are the
 decoder's own settings. The panel shows them while the plugin is selected (in
 Auto detect: once it has locked onto this plugin) - `choices` = `"value=Label|..."`
 makes a list, `""` a text field; exactly two choices with the values `0`
@@ -258,6 +274,73 @@ Choose values that stay valid (dab: the service's SId, not its position in
 the list). An older host ignores the message (wire `OPTION_CHOICES` 42); the
 offline test prints the final lists in its summary.
 
+**Option groups, the Settings panel, live option state.** With a few
+options, the flat row in declaration order is fine; with many, three more
+`kp::Option` fields (after `secret`, so every older initializer still
+compiles) arrange them:
+
+- `group` (text, at most 32 bytes): a heading. Options of the same group
+  are drawn together, where the group's first option is. The on / off
+  options (choices exactly `0` and `1`) of a group that is not advanced
+  become ONE strip of compact chips labelled with the group's name - a
+  pressed chip = on, its label only, its tip the option's help. Other
+  options in such a group are drawn as labelled controls inside it.
+- `advanced = true`: not in the row but in the decoder's **Settings**
+  panel (one button at the end of the plugin's controls, with a count of
+  the advanced options that are off their default), under the option's
+  group heading (no group = first, without a heading). The panel has a
+  Defaults button for all of them.
+- `when = "key=value[|value...]"` (`key` = another of your options): the
+  control is drawn only while that option's value (its default when the
+  user never set it) is one of the values - also inside the panel. A
+  malformed one, or one naming an option you don't declare, is dropped
+  (always drawn).
+
+They are layout only: values, keys, saving and `option()` are as before,
+and a kraken_doa or page from before them draws the plain row (with every
+option). kraken_doa takes the first 48 options of a plugin
+(`kp::wire::OPTIONS_MAX`; it was 16 until 2026-12-18 - the rest were
+dropped and could not be set).
+
+A control can also follow the receiver's state at run time:
+`host.option_state(key, kp::OptionState{state, badge, note})`.
+`state` `"inactive"` = drawn dimmed (still clickable: the setting is kept,
+it just has no effect now), `"hidden"` = not drawn now, `""` = normal (any
+other text counts as `""`); `badge` (at most 12 bytes) is shown after the
+label - a live count; `note` (at most 160 bytes) is added to the control's
+tip - say why it is inactive. Text is cleaned like the trunk messages'
+(`kp::wire::clean_text`: control characters dropped, cut at a character
+boundary). Only for one of your declared, non-secret options (others - also
+the host's own keys `verbose`, `log_raw` ... - are dropped, by the SDK and
+again by kraken_doa); an all-empty state = back to
+normal. Call it as often as you like - the SDK sends a state only when it
+differs from the last one sent for that option - but let it change at most
+about once a second per option. A state stays until you change it -
+nothing to set again after `reset()` (a retune: the controls keep the old
+band's look until your next pass, no blank in between); the host forgets
+them when the plugin process ends or restarts and when the VFO's decoder
+mode changes. (The SDK forgets its own copy at a RESET, so your first call
+after it is sent even when unchanged - one repeat, and an older host that
+cleared at a RESET gets it back.) Nothing of it is saved. kraken_doa adds them to the decoder's status
+(`"opt_state":{"<plugin>.<key>":{"state":..,"badge":..,"note":..}}`, empty
+fields left out); the offline test prints each change with `--verbose`
+(`(option state) KEY state="..." badge="..." note="..."`, a dropped one
+`(option state dropped) KEY: ...`) and the final states in its summary. An
+older host ignores it (wire `OPTION_STATE` 51). Example - a system switch
+whose band is not the one received, and a count of what it tracks:
+
+```cpp
+.options = {{"band", "Band", "a", "a=Band A|b=Band B", "The band received"},
+            {"sys_x", "X", "1", "0=Off|1=On", "Search for system X (band A)", false, false, "Systems"},
+            {"sys_y", "Y", "1", "0=Off|1=On", "Search for system Y (band B)", false, false, "Systems"},
+            {"x_window", "X channels", "auto", "auto=Auto|1=1-4|2=5-8", "help", false, false, "", false, "band=a"},
+            {"cpu", "CPU use", "1", "0=Low|1=Normal|2=High", "help", false, false, "Performance", true}},
+...
+// once a second:
+host.option_state("sys_x", on_band_a ? kp::OptionState{"", tracked_x ? std::to_string(tracked_x) : "", ""}
+                                     : kp::OptionState{"inactive", "", "on band A"});
+```
+
 **Auto detect**: when a VFO's decoder is on "Auto detect", every plugin the
 user left ticked (sidebar plugin list, "Auto detect"; all are by default)
 runs side by side, whatever the VFO's width - except plugins that set
@@ -273,7 +356,33 @@ the plugin: the same `process()` / `process_multi()`, `host.time()`,
 stream), carrier offset; a plugin at `.sample_rate = 0` gets that stream's
 rate. The one whose `valid()` frames dominate is shown, and only its voice /
 carrier offset is used. So a plugin must never call `valid()` on noise or
-on other protocols - it would steal the detection. (`Info::auto_detect` is
+on other protocols - it would steal the detection. Frames are counted, not
+time: a plugin that calls `valid()` every 10 ms outvotes one that calls it
+once per 40 ms frame. Other protocols can look like your own signal: a
+digital radio's preamble is a steady tone in an FM discriminator (M17 /
+D-STAR: 2400 Hz, up to 0.33 s), so `analog_id` checks what follows a tone
+before it reports one.
+
+**`.presence_only = true`** says your `valid()` marks that a signal is
+there (a tone, a carrier with an ID, a pattern), not frames that passed a
+check code (CRC, FEC, a checked sync with its parity). Set it when a false claim
+is possible and your calls are dense (analog_id: every ~10 ms from one tone
+or ID to carrier off). In Auto detect a plugin without it is "checked"; a
+checked plugin has *standing* with 2+ frames in the 4 s window, or 1+ while
+it leads. While one has standing the presence-only plugins are no
+candidates (one that leads yields at once). A claim that coexisted with
+checked frames (it began at or before the newest of them) is set aside
+until its count is 0 or 12 s after the last moment with standing
+(`PRESENCE_HOLDOFF_MS`); a claim that began after them (an FM over right
+after a digital one) waits only for the old lead's standing to end - up
+to 4 s after its last frame; otherwise every plugin counts as before.
+So a presence-only plugin still leads an analog channel, a false claim
+neither holds the VFO nor takes it back when the decoder's frames pause or
+end, and packets under a CTCSS tone are the packet decoder's while it has
+standing - the tone's again 12 s after (no lead in between). Nothing else
+changes: the squelch, DoA spans, talkers and a plugin chosen by hand. An
+older host ignores the key.
+(`Info::auto_detect` is
 deprecated and ignored; it is only kept so older plugins compile.) Hosts
 from before 2026-11 left out the plugins whose `min_vfo_rate` was more than
 twice the VFO's rate; the offline test harness (`tools/digi_test.cpp`, which
@@ -329,6 +438,42 @@ every antenna; `--channel K`: only antenna K through `process()`). (Array
 plugins, below, get every antenna in bursts instead - for measurements per
 antenna, not decoding.)
 
+**Gaps in the stream.** When a plugin reads slower than its samples come (a
+starved CPU), kraken_doa drops what the pipe refuses, and blocks its own queue
+couldn't keep; when kraken_doa itself falls behind it drops packets before the
+decimation: those samples never reach the plugin, and `host.time()` doesn't
+count them - the next block follows the last one as if nothing were missing. A
+decoder that keeps phase or time across blocks (a GNSS code / carrier loop, a
+frame timer) can ask to be told: set `.gaps = true` and override
+`void gap(uint64_t n)`. `n` = the samples cut, per antenna, at the plugin's
+input rate (`sample_rate`, or the VFO's); it comes before the first block
+after the cut. Several cuts with no block between them may come as one count
+or as calls one after another - add them up. The count is what is known lost,
+converted to the plugin's rate (a fraction of a sample waits for the next
+loss) - never a jump of positions: a beamformed VFO (FD-DAS hands whole hops
+over, some blocks none) and a resampler at a non-integer ratio send blocks of
+varying length with nothing missing. Samples heimdall lost before
+kraken_doa had them (its conversion fell behind, a flush, a slow connection)
+are told the same way since 2026-12-16: heimdall counts them in the 8091
+header. Not covered: an older heimdall (it sends no count), the packets
+kraken_doa skips while heimdall retunes, and the part of a heimdall L1 flush
+(retune, coherence recovery) that never became a sample set - a plugin that
+must survive those too still needs its own check (the gnss plugin: every
+channel losing lock in the same epoch). Only a
+plugin whose `--info` says `"gaps":true` gets the message; a host from before
+it never calls `gap()`. Array plugins keep `ArrayBlock::gap`. Wire: `GAP` 12
+(uint64 n). Offline: `--gaps g:T:LEN,b:T0:T1:PER_S:L0:L1,seed:N` cuts the
+input as live (a cut LEN s long at input second T; cuts at random times
+between T0 and T1, PER_S a second, each L0..L1 s long) and prints every cut
+and the total told. `--realtime X` feeds the input X times as fast as real
+time through a 1 s pipe and drops what doesn't fit, as kraken_doa does (X = 2:
+the plugin has half the CPU); `--cpu-pace X` does the same on a clock of the
+process's own CPU time (a machine X times slower than this one, repeatable on a
+busy host) - the summary prints the input dropped and the largest lag.
+`--cal T0:T1,...` flags those spans of the input (seconds) as calibration
+noise - `Host::calibrating()` true, as live for heimdall's noise-source bursts
+(wire CAL); a tap capture's own bursts are otherwise unflagged.
+
 **Retuning.** A decoder that searches for its signal beyond the VFO (the
 cells plugin looks for an LTE / NR carrier up to 20 MHz away) sets `.tunes =
 true` and calls `host.tune(rf_hz)`: kraken_doa then retunes so that rf_hz
@@ -374,10 +519,12 @@ Older hosts refuse such a plugin ("bad sample_rate").
 | `host.valid(start_s, end_s)` | the same, with the frame's samples (`host.time()` of its first sample and of its end) - **prefer it**: the VFO's **Digital squelch** opens only on these frames and takes the DoA from exactly these samples (see below) |
 | `host.audio(pcm, n)` | decoded audio, 8 kHz mono float (+-1). Only played when the user listens (Demod "Digital") or the VFO's "🗣 Transcribe" is on (Voice to Text writes it down); skip the work when `!host.voice_wanted()` |
 | `host.audio_channel(ch)` | optional: the talker channel (`kp::Talker::channel`, e.g. the DMR timeslot) the following `audio()` is from, when several transmissions run at once and you play one - Voice to Text then names the radio on that channel. Call it when it changes; -1 = unknown |
-| `host.voice_state(s)` | short call status shown next to the Listen button |
+| `host.voice_state(s)` | short call status shown in the VFO's row of its panel tab (while the VFO's decoded audio is heard) |
 | `host.freq_error(hz)` | measured carrier offset (+ = above the VFO centre): the host slowly re-centres the input. Optional |
 | `host.verbose()` | also report the messages a control channel repeats constantly: the decoder tab's "Show all messages" tick, or its Logging at "Log All" (while logging to disk is allowed) |
 | `host.time()` | seconds of input processed so far (sample clock) - use it for timeouts, not the wall clock |
+| `host.realtime()` | true when the input arrives in real time (live, kraken_doa's debug playback, the offline host's `--realtime` / `--cpu-pace`); false for a file read as fast as the plugin takes it (the offline host without those; kraken_doa's offline engine, digi_test, says so with wire `REALTIME` 13 = 0) - work shed under CPU load (the gnss plugin's governor) stays off there, so an offline result does not depend on the machine's other load. True in an older host (and an older plugin ignores the message) |
+| `host.calibrating()` | true while the samples are heimdall's noise source (a calibration burst: the antennas are switched off) or the moments after a retune - broadband noise, no signal. A decoder that measures the band itself (the gnss plugin's jamming monitor) ignores them, a tracking loop coasts. Wire CAL (11, one byte, sent when it changes, before the samples); always false offline and in an older host |
 | `host.sample_rate()` | the rate `process()` gets (Hz): `Info::sample_rate`, or the VFO's for a plugin that declares 0 |
 | `host.log(text)` | debug output (stderr) |
 | `host.map_point(p)` | a position on the web UI's 🗺 Map (`kp::MapPoint`, below) |
@@ -392,8 +539,10 @@ Older hosts refuse such a plugin ("bad sample_rate").
 | `host.message(from, text)` | a free-text message the decoder received (a pager text): kraken_doa looks for a street address in it and shows it as an incident (set `.messages = true`) |
 | `host.raw_wanted()` / `host.raw(text)` | one raw frame as text for the decoder data log (only while `raw_wanted()` - the VFO's Logging is "Log All"; written to `decoder_logs/<plugin id>/<plugin id>-YYYY-MM-DD.jsonl`) |
 | `host.talker(t)` / `host.talker_end(at_s, channel)` | who is transmitting (`kp::Talker`: radio ID, label, start / confirmed end in `host.time()`, channel, packet): the DoA is split per radio / aircraft (set `.talkers = true`, below) |
+| `host.keep_stream(seconds)` / `host.stream_reach_s()` | a longer stream for your packets (up to 30 s - a long signal named at its end) / how far before `host.time()` a packet may start now (1.25 s until a grant; see *A longer stream for late packets* below; wire STREAM_KEEP 50 + OPTION `stream_kept`, ignored by older hosts) |
 | `host.talker_forget(id)` | drops a talker now - its bearing, history and row in the 📡 DF list (wire TALKER_FORGET 33; ism: its unknown devices when "Unknown signals" is set to Ignore) |
 | `host.option_choices(key, choices)` | the choices of one of your options known only at run time (`{{value, label}, ...}`; dab: the ensemble's programmes): the panel shows the option as that list; `{}` = none (see Options above; wire OPTION_CHOICES 42, ignored by older hosts) |
+| `host.option_state(key, {state, badge, note})` | what one of your options' controls shows now: `"inactive"` (dimmed, + a note why) / `"hidden"` / `""`, a badge (a live count); sent on change only, at most ~1 per option per second; kept across `reset()`, forgotten when the process ends (see *Option groups* above; wire OPTION_STATE 51, ignored by older hosts) |
 | `host.video_frame(f)` | a reconstructed picture (`kp::VideoFrame`: width, height, format, pixels, label) drawn on a canvas in the decoder's tab - analog TV, screen-leakage (TEMPEST); set `.video = true` (see below) |
 | `host.plot(p)` | a line plot (`kp::Plot`) in the decoder's tab, or several, beside the video display, and one a click on sets an option (see *Array plugins: ... plots* below) |
 | `host.trunk_system(s)` | the trunked system this VFO hears (`kp::TrunkSystem`: network key, name, site, control channel or not) - see *Trunked systems* below (wire TRUNK_SYSTEM 43) |
@@ -402,7 +551,8 @@ Older hosts refuse such a plugin ("bad sample_rate").
 | `host.call(c)` | on a traffic channel: the call it carries now (`kp::Call`: ACTIVE / ENDED / RELEASED, target, source, slot, flags; wire 48) |
 
 **Voice.** Set `.voice = true` if the decoder sends audio (`host.audio`):
-only then does its panel tab offer the Listen button.
+it is heard with the VFO's Demod "Digital" (picking it makes the VFO heard),
+and only then does the VFO's row in its panel tab show the voice state.
 
 **Text messages → incidents.** A decoder of text messages (pagers...) can
 pass each one to `host.message(from, text)` and set `.messages = true`.
@@ -453,6 +603,10 @@ map" for the decoder from the start. Nothing reaches the map until the user
 ticks "Plot on map" in the decoder's tab (off by default, saved per VFO);
 the points are kept meanwhile. kraken_doa clears a decoder's points
 when the VFO is retuned or the decoder switched (your `reset()` runs then).
+What you still report about the samples from before the retune is dropped, not
+shown or logged under the new frequency. `reset()` itself may set facts, table
+rows, plots and choices; events, messages, map points, valid frames ... sent
+from inside it are dropped too.
 The offline test prints the final map points; `--station LAT,LON` sets the
 receiver location there. The shared library's decoders (`lib/`, written
 against `dig::Report`) report positions with `Report::map()` and read the
@@ -515,8 +669,10 @@ arrives is not used. A decoder that knows a frame is good only later (a
 long interleaver, a late Viterbi decision, a burst checked at its end)
 takes its packets and spans from the last ~1.2 s before it reports
 (inmarsat_c: the last second of its 8.64 s frame; inmarsat_aero: the end
-of a burst). The offline `--uca` test does not show this - it has every
-sample. The adsb plugin is the reference (`talker_packet`); its
+of a burst): `host.stream_reach_s()` says how far back from `host.time()`
+a packet may start (1.25 s of the default stream). The offline host drops a
+packet older than its stream as kraken_doa does ("N packets older than the
+ring"; each one with `--verbose`). The adsb plugin is the reference (`talker_packet`); its
 start times are within half a sample of the true ones. Which talker to
 report and how to test it: *ID separation* below. Two optional packet
 fields: `t.freq_hz` / `t.bw_hz` = the packet's channel inside your band
@@ -540,6 +696,40 @@ uses such packets as transmitters at known directions (the adsb plugin
 moves the last position on with the velocity: `packet_position`). Only
 give one that is good to some tens of metres. The offline test counts
 them ("talker packets:", "N with position"; each one with `--verbose`).
+
+**A longer stream for late packets (`host.keep_stream`).** A decoder that
+learns WHO sent a long signal only at its end - the morse plugin's FM foxes:
+a 15 s tune, then the callsign - asks for more: `host.keep_stream(30)` once
+(the constructor is fine). kraken_doa then keeps the VFO's stream that long
+for its packets and answers with what it granted; `host.stream_reach_s()`
+follows it (the grant less 2 s for the samples queued for the plugin: 28 s
+of a 30 s grant) - read it when you send, it can change (a new VFO rate or
+antenna count). The rule (`kp::stream_grant`, the same in the offline host):
+at most `STREAM_KEEP_MAX_S` (30 s), within `STREAM_KEEP_BYTES` (24 MiB) per
+VFO as 16-bit I/Q of every antenna - 30 s at 24 kHz with 5 antennas = 14.4 MB,
+12.5 s at 100 kHz, 4.1 s at 300 kHz -, nothing on a VFO above 500 kHz (it
+keeps its default stream), and all VFOs together within 96 MiB (a fifth VFO
+asking for its full budget gets less, or nothing; it grows when another VFO
+gives bytes back, by 2 s or more, keeping what it holds). The stream is kept from the
+request until the process ends or the decoder goes off - also through minutes
+without packets. Ask once: a changed request takes effect at most every 5 s
+(a withdrawal, keep_stream(0), at once). Ask only if you report that far back: it costs the memory
+for as long as the decoder runs. A plugin that never asks gets exactly the
+behaviour it had before the longer stream existed. Packets reported late are averaged by their
+own stream time (as if they had come in order) and shown with their samples'
+times (doa-per-talker.md *Late packets*); report each sample of a talker once
+- never the same samples twice. Reporting packets of one talker over another
+talker's committed samples on the same channel withdraws both (the
+late-overlap rule): name a transmitter only where you are sure it is the one
+keying. An older kraken_doa ignores the request
+(wire `STREAM_KEEP` 50) and never answers: `stream_reach_s()` stays 1.25 s, so
+the same code gives the last 1.25 s there. The offline test: "(stream) 30.0
+s asked, 30.0 s kept (24000 Hz, 5 antennas)" and "stream kept: 30.0 s
+(granted)" in the summary (antennas: `--channels`, else 5). Like kraken_doa,
+the offline host drops a packet whose samples (and the channel filter's run-in
+before them) are older than the grant less the receiver's lead (1.75 s: its
+queue for the plugin and the pipe): a packet within `stream_reach_s()` passes
+in both.
 
 **A packet's own covariance (separation by code).** A `multichannel`
 plugin (every antenna, below) that can isolate ONE transmitter's signal in
@@ -595,8 +785,8 @@ at most every second or so per row; the page sorts by any column and adds a
 entry's map point: clicking the row then shows it on the map (as the key of
 a talker: selects it in the DF panel). A row whose key is one of the values
 you sent with `option_choices` selects that choice when clicked - the same
-as picking it in the option's list - and, for a `voice` plugin, turns
-Listen on (dab: a programme's row, key = its SId); the page marks the row
+as picking it in the option's list - and, for a `voice` plugin, makes the
+VFO heard with Demod Digital (dab: a programme's row, key = its SId); the page marks the row
 whose key is the option's current value. The first that applies counts:
 map point, talker, choice. kraken_doa
 empties the rows when the VFO is retuned or the decoder switched. The
@@ -1014,7 +1204,9 @@ mixed from all of them. Every new decoder of such a signal does this.
   index / rate; correct for your filters' delays). kraken_doa takes packets
   up to 0.25 s: report <= 0.24 s of a longer frame - the part that is surely
   the transmitter's (from the sync on: radiosonde; back from the decoded end:
-  APRS). Lib plugins (`plugins/lib`): `RxContext::packet` with receiver
+  APRS). A long transmission named only at its end: `host.keep_stream`
+  (above), then packets back to back over the part that is surely its
+  sender's (morse: the carrier segment its ID was read in). Lib plugins (`plugins/lib`): `RxContext::packet` with receiver
   sample indexes (`dig::Bridge::clock(rate)` maps them; tetra, mpt1327).
 - **Transmissions** (`host.talker` / `talker_end`) for voice calls: the
   frame boundaries of the call, a new id ending the previous one. Also for

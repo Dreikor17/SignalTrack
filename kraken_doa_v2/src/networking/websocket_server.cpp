@@ -5,11 +5,14 @@
 #include "playback.hpp"
 #include "recorder.hpp"
 #include "submit.hpp"
+#include "offline_maps.hpp"
+#include "roads_store.hpp"
 #include "utils/json_escape.hpp"
 #include "utils/host_check.hpp"
 #include "utils/parse_num.hpp"
 #include "globals.hpp"
 #include "config.hpp"
+#include "net_ports.hpp"
 #include "control_handler.hpp"
 #include "message_builders.hpp"
 #include "decoder_log.hpp"
@@ -24,6 +27,8 @@
 #include "channel_manager.hpp"
 #include "networking/gpsd_client.hpp"
 #include "station_info.hpp"
+#include "mobile_pos.hpp"
+#include "app_icons.hpp"
 #include "signal_processing/fft_processor.hpp"
 #include "signal_processing/bin_doa.hpp"
 #include "doa_logger.hpp"
@@ -105,6 +110,7 @@ struct PerSocketData {
     size_t full_off = 0;
     uint32_t full_id = 0;
     uint8_t full_flags = 0;
+    uint64_t page_serial = 0;     // this socket's number (WebSocketServer::send_to_page): grows at every open, never reused
 };
 
 // Data-stream subscription bits (the heavy/optional streams).
@@ -361,6 +367,18 @@ void handle_fft_view(WS* ws, string_view args) {
 
 constexpr unsigned SPEC_MAX_BUFFERED = 256 * 1024;   // a frame skipped past this (types 7 / 9 / 10)
 
+// the windows the sweep pages show, for Signal ID's choice of round (R4: a page's zoomed window first)
+// and its list's order (R11) - sweep::set_page_views (uWS loop only)
+void publish_sweep_views() {
+    std::vector<std::pair<double, double>> v;
+    v.reserve(g_sweep_sockets.size());
+    for (ClientWS* ws : g_sweep_sockets) {
+        const sweep::View& sv = ws->getUserData()->sweep;
+        v.push_back({sv.lo_hz, sv.hi_hz});
+    }
+    sweep::set_page_views(std::move(v));
+}
+
 // SWEEP_VIEW:<seq>:<lo Hz>:<hi Hz>:<points> (sweep mode; transport level,
 // this connection only, like FFT_VIEW): the window the page shows (absolute
 // Hz, lo >= hi = the whole range) at its plot's width. Junk is ignored.
@@ -402,6 +420,7 @@ void handle_sweep_view(WS* ws, string_view args) {
         ud->levels_gen = sweep::levels_gen();
         g_sweep_sockets.insert(ws);
     }
+    publish_sweep_views();
 }
 
 // SWEEP_OVERVIEW:<points> (sweep mode; transport level, this connection only):
@@ -445,6 +464,11 @@ void handle_sweep_full(WS* ws, string_view arg) {
 // second - for the page's network rate. No counter (other platforms): no
 // message. Junk is ignored
 std::unordered_set<ClientWS*> g_net_sockets;   // sockets with NET_STATS on (uWS loop only)
+// WebSocketServer::send_to_page: the open sockets by their serial (uWS loop only). A serial is never
+// given twice, so an answer for a page that closed never reaches a later socket at the same address
+std::unordered_map<uint64_t, ClientWS*> g_page_by_serial;
+uint64_t g_page_serial_next = 0;
+thread_local uint64_t g_page_serial_cur = 0;   // the page whose command is being handled (0 = none)
 template<typename WS>
 void send_net_stats(WS* ws, int64_t now) {
     PerSocketData* ud = ws->getUserData();
@@ -913,6 +937,105 @@ void send_ca_certificate(Res* res, uWS::HttpRequest* req) {
        ->end(pem);
 }
 
+
+// --- Offline maps (offline_maps.hpp): the HTTP side -------------------------------
+// Every answer of these routes carries nosniff and a CSP that runs nothing: a
+// stored blob goes out only with an image type taken from its own bytes.
+template <typename Res>
+void om_send(Res* res, const offmap::Reply& r) {
+    res->writeStatus(offmap::status_line(r.code));
+    res->writeHeader("X-Content-Type-Options", "nosniff");
+    res->writeHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res->writeHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res->writeHeader("Content-Type", r.content_type.empty() ? std::string_view("text/plain; charset=utf-8")
+                                                            : std::string_view(r.content_type));
+    res->writeHeader("Cache-Control", r.code == 200 && r.cacheable ? "private, max-age=300" : "no-store");
+    // a vector tile stored gzip'd goes out as stored (uWS writes the length of
+    // these bytes and compresses no HTTP body itself: nothing is compressed twice)
+    if (r.code == 200 && !r.content_encoding.empty()) res->writeHeader("Content-Encoding", r.content_encoding);
+    if (r.code == 503) res->writeHeader("Retry-After", "1");
+    res->end(r.body);
+}
+// GET /vendor/: the vendored libraries (no CSP here: a worker script runs
+// under its own response's CSP, and MapLibre's worker fetches the tiles)
+template <typename Res>
+void vendor_send(Res* res, const offmap::Reply& r) {
+    res->writeStatus(offmap::status_line(r.code));
+    res->writeHeader("X-Content-Type-Options", "nosniff");
+    res->writeHeader("Cross-Origin-Resource-Policy", "same-origin");
+    if (r.code == 200 || r.code == 304) {
+        res->writeHeader("Cache-Control", "no-cache");
+        res->writeHeader("ETag", r.etag);
+    } else {
+        res->writeHeader("Cache-Control", "no-store");
+    }
+    if (r.code == 304) { res->endWithoutBody(); return; }
+    res->writeHeader("Content-Type", r.content_type.empty() ? std::string_view("text/plain; charset=utf-8")
+                                                            : std::string_view(r.content_type));
+    res->end(r.body);
+}
+// the Host / Origin check, the X-Kraken-Offmap header and the token; false =
+// answered. Before anything that could change state or depend on the store: a
+// cross-site page (an <img>, a no-cors fetch: no Origin) can send no custom
+// header, so without the token set it can still not learn which tiles are
+// saved (where the station is) nor take an area's `who` window.
+template <typename Res>
+bool om_allowed(Res* res, uWS::HttpRequest* req) {
+    if (req->getHeader("x-kraken-offmap") != "1") {
+        om_send(res, offmap::Reply{403, "X-Kraken-Offmap: 1 required", "", false});
+        return false;
+    }
+    if (!request_allowed(req)) {
+        std::cerr << "[WS] Refused cross-origin / unknown-host request (Host: " << req->getHeader("host")
+                  << ", Origin: " << req->getHeader("origin") << ") - set KRAKEN_ALLOWED_HOSTS to allow a name" << std::endl;
+        om_send(res, offmap::Reply{403, "request refused", "", false});
+        return false;
+    }
+    if (auth_required() && !token_matches(req->getHeader("x-kraken-token"))) {
+        om_send(res, offmap::Reply{401, "Access token required", "", false});
+        return false;
+    }
+    return true;
+}
+// an answer from a store thread, sent on the uWS loop (unless the client left)
+template <typename Res>
+offmap::Done om_later(Res* res, std::shared_ptr<bool> aborted) {
+    return [res, aborted](offmap::Reply r) {
+        if (!loop) return;
+        loop->defer([res, aborted, r = std::move(r)]() {
+            if (*aborted) return;
+            *aborted = true;
+            om_send(res, r);
+        });
+    };
+}
+// Road data (roads_store.hpp): an answer of POST /roads_upload with the offline-maps
+// routes' headers; close = the connection is closed once the answer is out (a body
+// whose length is not known)
+template <typename Res>
+void rd_send(Res* res, const roads::Reply& r, bool close) {
+    res->writeStatus(offmap::status_line(r.code));
+    res->writeHeader("X-Content-Type-Options", "nosniff");
+    res->writeHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res->writeHeader("Cross-Origin-Resource-Policy", "same-origin");
+    res->writeHeader("Content-Type", "text/plain; charset=utf-8");
+    res->writeHeader("Cache-Control", "no-store");
+    if (r.code == 503) res->writeHeader("Retry-After", "1");
+    res->end(r.body, close);
+}
+// an upload's body (rule S32): only ROADS_UPLOAD_IDLE_S without a byte ends it. uWS's own timer
+// (HttpContext.h) ends a body slower than 16 kB/s over 10 s; this is set after it, on every piece
+// but the last, once after the handler returns, and after a resume (pause / resume set their own).
+// (+ 4: the timer counts in 4 s steps from the last one, so the end comes 120 - 124 s after the last byte)
+template <bool SSL>
+void up_idle(uWS::HttpResponse<SSL>* res) { us_socket_timeout(SSL ? 1 : 0, (us_socket_t*) res, ROADS_UPLOAD_IDLE_S + 4); }
+// the part after prefix, raw: no '%' (nothing encoded is taken), no query
+bool om_rest(uWS::HttpRequest* req, std::string_view prefix, std::string_view* rest) {
+    const std::string_view url = req->getUrl();
+    if (url.size() <= prefix.size() || url.substr(0, prefix.size()) != prefix) return false;
+    *rest = url.substr(prefix.size());
+    return rest->find('%') == std::string_view::npos;
+}
 } // namespace
 
 string WebSocketServer::load_html_content() {
@@ -969,6 +1092,18 @@ void WebSocketServer::verify_ssl_certificates() {
     certstatus::init();
 }
 
+// a Home Screen icon (navigation.md rule M17; include/app_icons.hpp, made by tools/make_app_icon.py)
+template <typename Res>
+void send_app_icon(Res* res, uWS::HttpRequest* req) {
+    if (!request_allowed(req)) { refuse_request(res, req); return; }
+    const unsigned char* d = nullptr;
+    std::size_t n = 0;
+    if (!app_icons::find(req->getUrl(), d, n)) { res->writeStatus("404 Not Found")->end("not found"); return; }
+    res->writeHeader("Content-Type", "image/png")
+       ->writeHeader("Cache-Control", "max-age=86400")
+       ->end(std::string_view(reinterpret_cast<const char*>(d), n));
+}
+
 uWS::SSLApp WebSocketServer::create_ssl_app() {
     uWS::SocketContextOptions ssl_options = {};
     ssl_options.key_file_name = SSL_KEY_FILE;
@@ -997,6 +1132,11 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                ->end(js_content);
         })
         .get("/krakensdr-ca.crt", [](auto* res, auto* req) { send_ca_certificate(res, req); })
+        // 🗺 the vendored map libraries (web_vendor/, offline-maps.md 9.5 / 9.6): read per request like the page
+        .get("/vendor/*", [](auto* res, auto* req) {
+            if (!request_allowed(req)) { refuse_request(res, req); return; }
+            vendor_send(res, offmap::vendor_get(req->getUrl(), req->getHeader("if-none-match")));
+        })
         .get("/krakensdr.crt", [](auto* res, auto* req) { send_ca_certificate(res, req); })   // PR #5's page
         .get("/array_calculator.html", [](auto* res, auto* /*req*/) {
             // Antenna array calculator (opened from the MUSIC DoA panel):
@@ -1116,6 +1256,266 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                     rec::upload_on_drain(st->up, [res, st]() {
                         if (!loop) return;
                         loop->defer([res, st]() { if (!st->aborted) res->resume(); });
+                    });
+                }
+            });
+        })
+        // 🗺 Offline maps (offline_maps.hpp, docs/dev/offline-maps.md section 5):
+        // saved tiles; the store's work runs on its own threads
+        .get("/maptiles/*", [](auto* res, auto* req) {
+            if (!om_allowed(res, req)) return;
+            std::string_view rest;
+            std::string set;
+            int z = 0;
+            uint32_t x = 0, y = 0;
+            if (!om_rest(req, "/maptiles/", &rest) || !offmap::parse_tile_path(rest, &set, &z, &x, &y)) {
+                om_send(res, offmap::Reply{400, "bad tile path", "", false});
+                return;
+            }
+            auto aborted = std::make_shared<bool>(false);
+            res->onAborted([aborted]() { *aborted = true; });
+            offmap::get_tile(set, z, x, y, om_later(res, aborted));
+        })
+        .post("/maptiles/*", [](auto* res, auto* req) {
+            if (!om_allowed(res, req)) return;
+            std::string_view rest;
+            std::string set;
+            int z = 0;
+            uint32_t x = 0, y = 0;
+            uint64_t area = 0, len = 0;
+            const std::string_view none_q = req->getQuery("none");
+            const bool none = none_q == "1";
+            if (!om_rest(req, "/maptiles/", &rest) || !offmap::parse_tile_path(rest, &set, &z, &x, &y) ||
+                !offmap::parse_uint(req->getQuery("area"), (uint64_t(1) << 53), &area) ||
+                !(none_q.empty() || none_q == "0" || none)) {
+                om_send(res, offmap::Reply{400, "bad tile path", "", false});
+                return;
+            }
+            const std::string_view cl = req->getHeader("content-length");
+            if (cl.empty()) { om_send(res, offmap::Reply{411, "a length is needed", "", false}); return; }
+            if (!offmap::parse_uint(cl, uint64_t(1) << 40, &len)) { om_send(res, offmap::Reply{400, "bad length", "", false}); return; }
+            if (len > static_cast<uint64_t>(OFFMAP_MAX_TILE_BYTES)) {
+                om_send(res, offmap::Reply{413, "the tile is larger than " + std::to_string(OFFMAP_MAX_TILE_BYTES) + " bytes", "", false});
+                return;
+            }
+            if (none != (len == 0)) {
+                om_send(res, offmap::Reply{400, none ? "a no-tile mark has no body" : "no tile in the body", "", false});
+                return;
+            }
+            struct St { std::string body; uint64_t len; };
+            auto st = std::make_shared<St>(St{std::string(), len});
+            st->body.reserve(static_cast<size_t>(len));
+            auto aborted = std::make_shared<bool>(false);
+            res->onAborted([aborted]() { *aborted = true; });
+            res->onData([res, st, aborted, set, z, x, y, area, none](std::string_view chunk, bool last) {
+                if (*aborted) return;
+                if (st->body.size() + chunk.size() > st->len) return;   // (uWS stops at the length)
+                st->body.append(chunk);
+                if (!last) return;
+                offmap::post_tile(set, z, x, y, static_cast<int64_t>(area), none, std::move(st->body), om_later(res, aborted));
+            });
+        })
+        .get("/maptiles_missing/*", [](auto* res, auto* req) {
+            if (!om_allowed(res, req)) return;
+            std::string_view set;
+            uint64_t area = 0, max = 0;
+            const std::string_view who = req->getQuery("who");
+            const std::string_view zq = req->getQuery("z"), bxq = req->getQuery("bx"), byq = req->getQuery("by");
+            if (!zq.empty() || !bxq.empty() || !byq.empty()) {
+                // one 256 x 256 block of a level as bits (section 9.5): the three together
+                uint64_t z = 0, bx = 0, by = 0;
+                if (!om_rest(req, "/maptiles_missing/", &set) || !offmap::valid_set_id(set) ||
+                    !offmap::parse_uint(req->getQuery("area"), (uint64_t(1) << 53), &area) || !offmap::valid_who(who) ||
+                    !offmap::parse_uint(zq, 22, &z) || !offmap::parse_uint(bxq, 1u << 14, &bx) || !offmap::parse_uint(byq, 1u << 14, &by)) {
+                    om_send(res, offmap::Reply{400, "bad request", "", false});
+                    return;
+                }
+                auto aborted = std::make_shared<bool>(false);
+                res->onAborted([aborted]() { *aborted = true; });
+                offmap::get_missing_block(std::string(set), static_cast<int64_t>(area), std::string(who), static_cast<int>(z),
+                                          static_cast<uint32_t>(bx), static_cast<uint32_t>(by), om_later(res, aborted));
+                return;
+            }
+            if (!om_rest(req, "/maptiles_missing/", &set) || !offmap::valid_set_id(set) ||
+                !offmap::parse_uint(req->getQuery("area"), (uint64_t(1) << 53), &area) ||
+                !offmap::parse_uint(req->getQuery("max"), 2000, &max) || max == 0 || !offmap::valid_who(who)) {
+                om_send(res, offmap::Reply{400, "bad request", "", false});
+                return;
+            }
+            auto aborted = std::make_shared<bool>(false);
+            res->onAborted([aborted]() { *aborted = true; });
+            offmap::get_missing(std::string(set), static_cast<int64_t>(area), static_cast<int>(max), std::string(who),
+                                om_later(res, aborted));
+        })
+        .get("/maptiles_area/*", [](auto* res, auto* req) {
+            if (!om_allowed(res, req)) return;
+            std::string_view set;
+            uint64_t area = 0;
+            if (!om_rest(req, "/maptiles_area/", &set) || !offmap::valid_set_id(set) ||
+                !offmap::parse_uint(req->getQuery("area"), (uint64_t(1) << 53), &area)) {
+                om_send(res, offmap::Reply{400, "bad request", "", false});
+                return;
+            }
+            auto aborted = std::make_shared<bool>(false);
+            res->onAborted([aborted]() { *aborted = true; });
+            offmap::get_area(std::string(set), static_cast<int64_t>(area), om_later(res, aborted));
+        })
+        .post("/maptiles_batch/*", [](auto* res, auto* req) {
+            // many tiles in one request (section 9.5): the body (at most 16 MiB) is
+            // collected here, then parsed, checked and stored by the store's thread
+            if (!om_allowed(res, req)) return;
+            std::string_view set;
+            uint64_t area = 0, len = 0;
+            const std::string_view who = req->getQuery("who");
+            if (!om_rest(req, "/maptiles_batch/", &set) || !offmap::valid_set_id(set) ||
+                !offmap::parse_uint(req->getQuery("area"), (uint64_t(1) << 53), &area) || !offmap::valid_who(who)) {
+                om_send(res, offmap::Reply{400, "bad request", "", false});
+                return;
+            }
+            const std::string_view cl = req->getHeader("content-length");
+            if (cl.empty()) { om_send(res, offmap::Reply{411, "a length is needed", "", false}); return; }
+            if (!offmap::parse_uint(cl, uint64_t(1) << 40, &len)) { om_send(res, offmap::Reply{400, "bad length", "", false}); return; }
+            if (len > static_cast<uint64_t>(OFFMAP_MAX_BATCH_BYTES)) {
+                om_send(res, offmap::Reply{413, "a batch is at most " + std::to_string(OFFMAP_MAX_BATCH_BYTES) + " bytes", "", false});
+                return;
+            }
+            if (len == 0) { om_send(res, offmap::Reply{400, "an empty batch", "", false}); return; }
+            if (!offmap::batch_begin()) { om_send(res, offmap::Reply{503, "busy: try again", "", false}); return; }
+            struct St { std::string body; uint64_t len; bool handed = false; };
+            auto st = std::make_shared<St>(St{std::string(), len});
+            st->body.reserve(static_cast<size_t>(len));
+            auto aborted = std::make_shared<bool>(false);
+            res->onAborted([aborted, st]() {
+                *aborted = true;
+                if (!st->handed) { st->handed = true; offmap::batch_abort(); }   // (the slot back: the body never came)
+            });
+            res->onData([res, st, aborted, set = std::string(set), area, who = std::string(who)](std::string_view chunk, bool last) {
+                if (*aborted || st->handed) return;
+                if (st->body.size() + chunk.size() > st->len) return;   // (uWS stops at the length)
+                st->body.append(chunk);
+                if (!last) return;
+                st->handed = true;
+                offmap::post_batch(set, static_cast<int64_t>(area), who, std::move(st->body), om_later(res, aborted));
+            });
+        })
+        .post("/maptiles_upload/*", [](auto* res, auto* req) {
+            if (!om_allowed(res, req)) return;
+            const std::string_view url = req->getUrl();
+            const std::string_view prefix = "/maptiles_upload/";
+            const std::string name = url.size() > prefix.size() ? url_decode(url.substr(prefix.size())) : std::string();
+            const std::string_view cl = req->getHeader("content-length");
+            uint64_t len = 0;
+            const bool has_len = !cl.empty() && offmap::parse_uint(cl, uint64_t(1) << 50, &len);
+            if (!cl.empty() && !has_len) { om_send(res, offmap::Reply{400, "bad length", "", false}); return; }
+            offmap::Reply refusal;
+            offmap::Upload* up = request_name_ok(name) ? offmap::upload_begin(name, has_len, len, &refusal) : nullptr;
+            if (!up) {
+                if (!request_name_ok(name)) refusal = offmap::Reply{400, "not a valid file name", "", false};
+                om_send(res, refusal);
+                return;
+            }
+            struct St { offmap::Upload* up; std::shared_ptr<bool> aborted; };
+            auto st = std::make_shared<St>(St{up, std::make_shared<bool>(false)});
+            res->onAborted([st]() {
+                *st->aborted = true;
+                if (st->up) offmap::upload_abort(st->up);
+                st->up = nullptr;
+            });
+            if (loop) loop->defer([res, st]() { if (!*st->aborted && st->up) up_idle(res); });
+            res->onData([res, st](std::string_view chunk, bool last) {
+                if (!st->up) return;
+                if (!last) up_idle(res);
+                bool pause = false;
+                if (!offmap::upload_data(st->up, chunk, &pause)) {
+                    offmap::upload_abort(st->up);
+                    st->up = nullptr;
+                    *st->aborted = true;
+                    om_send(res, offmap::Reply{400, "more data than announced", "", false});
+                    return;
+                }
+                if (last) {
+                    offmap::Upload* u = st->up;
+                    st->up = nullptr;
+                    offmap::upload_finish(u, om_later(res, st->aborted));
+                    return;
+                }
+                if (pause) {
+                    res->pause();
+                    offmap::upload_on_drain(st->up, [res, st]() {
+                        if (!loop) return;
+                        loop->defer([res, st]() { if (!*st->aborted) { res->resume(); up_idle(res); } });
+                    });
+                }
+            });
+        })
+        .post("/roads_upload/*", [](auto* res, auto* req) {
+            // Road data (docs/dev/navigation.md rule S4): an OpenStreetMap extract, the raw
+            // file as the body - behind the offline maps' gate (header, Host / Origin, token);
+            // the store writes it on a thread of its own, this loop only hands chunks over
+            if (!om_allowed(res, req)) return;
+            const std::string_view url = req->getUrl();
+            const std::string_view prefix = "/roads_upload/";
+            const std::string name = url.size() > prefix.size() ? url_decode(url.substr(prefix.size())) : std::string();
+            const std::string_view cl = req->getHeader("content-length");
+            uint64_t len = 0;
+            const bool has_len = !cl.empty() && offmap::parse_uint(cl, uint64_t(1) << 50, &len);
+            if (!cl.empty() && !has_len) { rd_send(res, roads::Reply{400, "Bad length"}, true); return; }
+            // a refusal before the body: answered at once, the body read and dropped to its end
+            // (a browser reads no answer before it has sent the whole body: a connection
+            // closed under it is "network error", not the sentence); the connection stays open.
+            // The handler only feeds uWS's idle timer while a large body is dropped: no close
+            // in it - in the read that brought the headers the answer is still in the cork buffer
+            auto refuse_early = [res, has_len, len](const roads::Reply& r) {
+                rd_send(res, r, !has_len);
+                if (has_len && len > 0) res->onData([res](std::string_view, bool last) { if (!last) up_idle(res); });
+            };
+            if (!request_name_ok(name)) { refuse_early(roads::Reply{400, "Not a valid file name"}); return; }
+            struct St {
+                roads::UploadP up;
+                bool answered = false, paused = false, last = false;
+            };
+            auto st = std::make_shared<St>();
+            roads::Reply refusal;
+            // the store's one answer (any thread): on this loop, unless the client left
+            roads::Done done = [res, st](roads::Reply r) {
+                if (!loop) return;
+                loop->defer([res, st, r = std::move(r)]() {
+                    if (st->answered) return;
+                    st->answered = true;
+                    st->up.reset();
+                    if (st->paused) { st->paused = false; res->resume(); }
+                    // (in the middle of the body: the rest is read and dropped, as above; an upload a new try
+                    // replaced: closed - rule S34)
+                    rd_send(res, r, r.close);
+                });
+            };
+            st->up = roads::upload_begin(name, has_len, len, std::move(done), &refusal);
+            if (!st->up) { refuse_early(refusal); return; }
+            res->onAborted([st]() {
+                st->answered = true;
+                if (st->up) roads::upload_abort(st->up);
+                st->up.reset();
+            });
+            // (rule S32: the timer, once the handler has returned - uWS arms its own 10 s then)
+            if (loop) loop->defer([res, st]() { if (!st->answered && !st->last && !st->paused) up_idle(res); });
+            res->onData([res, st](std::string_view chunk, bool last) {
+                if (last) st->last = true;
+                else up_idle(res);
+                if (!st->up) return;   // answered: the rest of the body dropped, the connection kept (rule S4)
+                bool pause = false;
+                if (!roads::upload_data(st->up, chunk, &pause)) { st->up.reset(); return; }   // (its answer is on the way)
+                if (last) { roads::upload_finish(st->up); return; }
+                if (pause && !st->paused) {
+                    st->paused = true;
+                    res->pause();
+                    roads::upload_on_drain(st->up, [res, st]() {
+                        if (!loop) return;
+                        loop->defer([res, st]() {
+                            if (st->answered || !st->paused) return;
+                            st->paused = false;
+                            res->resume();
+                            up_idle(res);
+                        });
                     });
                 }
             });
@@ -1328,6 +1728,16 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                ->writeHeader("Cache-Control", "private, max-age=3600")
                ->end(buf.str());
         })
+        // the Home Screen (navigation.md rule M17): the manifest and its icons, from memory
+        .get("/manifest.webmanifest", [](auto* res, auto* req) {
+            if (!request_allowed(req)) { refuse_request(res, req); return; }
+            res->writeHeader("Content-Type", "application/manifest+json")
+               ->writeHeader("Cache-Control", "no-cache")
+               ->end(web_app_manifest(auth_required()));
+        })
+        .get("/app-icons/*", [](auto* res, auto* req) { send_app_icon(res, req); })
+        .get("/apple-touch-icon.png", [](auto* res, auto* req) { send_app_icon(res, req); })
+        .get("/apple-touch-icon-precomposed.png", [](auto* res, auto* req) { send_app_icon(res, req); })
         .get("/*", [](auto* res, auto* /*req*/) {
             string html_content = load_html_content();
             res->writeHeader("Content-Type", "text/html; charset=utf-8")
@@ -1373,6 +1783,8 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                 return;
             }
             std::cout << "[WS] Client CONNECTED! Total clients: " << count << std::endl;
+            ws->getUserData()->page_serial = ++g_page_serial_next;   // (send_to_page)
+            g_page_by_serial[ws->getUserData()->page_serial] = ws;
 
             if (auth_required()) {
                 const std::string ip(ws->getRemoteAddressAsText());
@@ -1492,7 +1904,10 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
             }
 
             // a page's own command (power commands are taken only from here)
+            mobilepos::PageSocket page_sock(reinterpret_cast<uintptr_t>(ws));   // (Phone: which page sends a fix)
+            g_page_serial_cur = ws->getUserData()->page_serial;   // (send_to_page: who asked)
             ControlHandler::handle_page_message(message);
+            g_page_serial_cur = 0;
         },
         
         // a socket's queue drained: the next parts of its full set (SWEEP_FULL)
@@ -1502,9 +1917,11 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
         },
 
         .close = [](auto* ws, int code, string_view reason) {
+            mobilepos::socket_closed(reinterpret_cast<uintptr_t>(ws));   // the page giving the phone position: at once (rule M13)
+            g_page_by_serial.erase(ws->getUserData()->page_serial);
             g_pending_auth.erase(ws);
             g_spec_sockets.erase(ws);
-            g_sweep_sockets.erase(ws);
+            if (g_sweep_sockets.erase(ws)) publish_sweep_views();
             g_net_sockets.erase(ws);
             g_video_sockets.erase(ws);
             g_bh_pages.erase(ws);
@@ -1572,7 +1989,7 @@ void redirect_to_https(sniff_fd fd) {
         resp = "HTTP/1.1 301 Moved Permanently\r\nLocation: https://" + host + path +
                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     } else {
-        const std::string body = "This page is served over HTTPS: open https://<this address>:" + std::to_string(WEB_PORT) + "/\n";
+        const std::string body = "This page is served over HTTPS: open https://<this address>:" + std::to_string(net_ports::web()) + "/\n";
         resp = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: " + std::to_string(body.size()) +
                "\r\nConnection: close\r\n\r\n" + body;
     }
@@ -1632,9 +2049,9 @@ void WebSocketServer::web_server_main() {
             }
             return fd + 1;   // "not adopted here": adoptSocket() follows once it is known to be TLS
         });
-        ssl_app.listen(WEB_PORT, LIBUS_LISTEN_EXCLUSIVE_PORT, [](auto* listen_socket) {
+        ssl_app.listen(net_ports::web(), LIBUS_LISTEN_EXCLUSIVE_PORT, [](auto* listen_socket) {
             if (listen_socket) {
-                cout << "HTTPS server listening on port " << WEB_PORT << endl;
+                cout << "HTTPS server listening on port " << net_ports::web() << endl;
                 
                 loop = uWS::Loop::get();
                 // SWEEP_FULL_Z: the compressor's "a part is ready" -> the waiting sockets, on this loop
@@ -1865,14 +2282,14 @@ void WebSocketServer::web_server_main() {
                 // first (the TUI otherwise swallows the message), then leave
                 // without destructors - same rule as main()'s shutdown path.
                 StatusDashboard::end();
-                cerr << "FATAL ERROR: Failed to listen on HTTPS port " << WEB_PORT
+                cerr << "FATAL ERROR: Failed to listen on HTTPS port " << net_ports::web()
                      << " - is another kraken_doa (or kraken_pr) already using it?"
 #ifdef _WIN32
                      // or a port range Hyper-V / WSL / Docker reserved (bind is refused then)
-                     << " (check: netstat -ano -p tcp | findstr :" << WEB_PORT
+                     << " (check: netstat -ano -p tcp | findstr :" << net_ports::web()
                      << " and: netsh interface ipv4 show excludedportrange protocol=tcp)" << endl;
 #else
-                     << " (check: ss -tlnp | grep " << WEB_PORT << ")" << endl;
+                     << " (check: ss -tlnp | grep " << net_ports::web() << ")" << endl;
 #endif
                 platform::fast_exit(1);
             }
@@ -1906,6 +2323,18 @@ void WebSocketServer::broadcast_json_message(const string& json) {
         if (global_ssl_app) {
             global_ssl_app->publish(TOPIC_CTL, json_copy, uWS::TEXT, false);
         }
+    });
+}
+
+uint64_t WebSocketServer::current_page() { return g_page_serial_cur; }
+
+void WebSocketServer::send_to_page(uint64_t page, std::string json) {
+    if (!global_ssl_app || !loop || !page || json.empty()) return;
+    // (the set and the send on the uWS loop only; a page that closed meanwhile: dropped)
+    loop->defer([page, json = std::move(json)]() {
+        auto it = g_page_by_serial.find(page);
+        if (it == g_page_by_serial.end() || it->second->getUserData()->page_serial != page) return;
+        it->second->send(json, uWS::TEXT);
     });
 }
 
@@ -2000,11 +2429,11 @@ void WebSocketServer::doa_http_server_thread() {
             .get("/*", [](auto* res, auto* /*req*/) {
                 res->writeStatus("404 Not Found")->end("Not found");
             })
-            .listen(DOA_HTTP_PORT, LIBUS_LISTEN_EXCLUSIVE_PORT, [](auto* listen_socket) {
+            .listen(net_ports::doa_http(), LIBUS_LISTEN_EXCLUSIVE_PORT, [](auto* listen_socket) {
                 if (listen_socket) {
-                    cout << "DOA HTTP server listening on http://localhost:" << DOA_HTTP_PORT << "/DOA_value.html" << endl;
+                    cout << "DOA HTTP server listening on http://localhost:" << net_ports::doa_http() << "/DOA_value.html" << endl;
                 } else {
-                    cerr << "WARNING: Failed to listen on HTTP port " << DOA_HTTP_PORT << " for DOA_value.html" << endl;
+                    cerr << "WARNING: Failed to listen on HTTP port " << net_ports::doa_http() << " for DOA_value.html" << endl;
                 }
             }).run();
     } catch (const exception& e) {

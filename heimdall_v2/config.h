@@ -91,6 +91,10 @@
 // A hop waits for its packets at most this much longer than they take (a
 // stalled stream must not stop the sweep)
 #define SWEEP_DWELL_GRACE_MS     250
+// set_sweep_look (a client's look at one held round, kraken_doa's Signal ID):
+// at most the packets of SWEEP_DWELL_MAX_MS (sweep_hop_packets(5000), checked
+// in sweep.hpp)
+#define SWEEP_LOOK_PACKETS_MAX   733u
 // Gain by region (set_sweep_gains): at most this many points (borders) in the table
 #define SWEEP_GAIN_POINTS_MAX    64u
 // The conversion worker's wait slice in sweep mode (sdr_pipeline.cpp): it
@@ -215,6 +219,7 @@
 // correlation threads), so it has no RT priority here.
 #define RT_PRIO_USB_READER      20  // per-device librtlsdr async reader threads
 #define RT_PRIO_SAMPLE_DRAIN    15  // L1 -> L2-raw aligned-collection thread
+#define RT_PRIO_LAG_SHIFT       10  // the lag shift's timer (sleeps; ends each register span on time)
 
 // librtlsdr async USB transfer buffers (buf_num passed to rtlsdr_read_async).
 // 0 = library default (15 x 32 KB ~= 102 ms cushion @ 2.4 MSPS). A larger ring

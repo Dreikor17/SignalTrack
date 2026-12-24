@@ -130,6 +130,8 @@ int DecimatorManager::addDecimator() {
                 instance->music_processor->setArrayOffset(reference->music_processor->getArrayOffset());
                 instance->music_processor->setFBAveragingEnabled(reference->music_processor->isFBAveragingEnabled());
                 instance->music_processor->setCovarianceAveragingAlpha(reference->music_processor->getCovarianceAveragingAlpha());
+                instance->music_processor->setEduOffset(reference->music_processor->getEduOffset());   // Educational
+                instance->music_processor->setEduSmoothing(reference->music_processor->getEduSmoothing());
                 // Custom element positions, snapshot config and elevation grid
                 // too: they are array-wide settings, and the settings replay
                 // (CUSTOM_POSITIONS / MUSIC_NUM_SNAPSHOTS / ... before
@@ -384,6 +386,11 @@ void DecimatorManager::ensureDigital(DecimatorInstance& inst) {
     inst.digital->set_talker_handler([td](const dig::TalkerSpan& s) { td->add_span(s); });
     // array plugins: transmitters' covariances -> spatial talkers
     inst.digital->set_spatial_handler([td](const dig::SpatialReport& s) { td->add_spatial(s); });
+    // a plugin's request for a longer packet stream (kp::Host::keep_stream) and what is kept
+    inst.digital->set_keep_handler([td](const std::string& p, double want_s) {
+        if (want_s >= 0) td->keep_stream(p, want_s);
+        return td->stream_kept_s();
+    });
     // a plugin's retune request (kp::Host::tune): checked here, carried out
     // on the uWS loop like a browser's command (only the VFO's id is held)
     const int id = inst.id;

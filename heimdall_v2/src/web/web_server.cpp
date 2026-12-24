@@ -3,10 +3,13 @@
 #include "html_loader.hpp"
 #include "../sdr/sdr_init.hpp"
 #include "../sdr/pipeline_control.hpp"
+#include "../sdr/sdr_pipeline.hpp"
 #include "../sdr/downconverter.hpp"
 #include "../sdr/sweep.hpp"
 #include "../dsp/correlation.hpp"  // For build_correlation_message
 #include "../dsp/compensation.hpp" // get_phase_compensation_state (kerberos stale check)
+#include "../dsp/manual_calibration.hpp"
+#include "../dsp/lag_shift.hpp"
 #include "../core/config.hpp"
 #include "../core/logging.hpp"
 #include "../core/utils.hpp"
@@ -15,6 +18,7 @@
 #include "../core/forward_comp.hpp"
 #include "../core/version_info.hpp"
 #include "../core/station_identity.hpp"
+#include "../core/restart.hpp"
 #include "App.h"  // uWebSockets main header
 #ifdef _WIN32
 #include "../net/tcp_common.hpp"  // listen_error_detail
@@ -151,22 +155,15 @@ static std::string build_state_message() {
         + ",\"generic_rtlsdr\":" + (generic_rtlsdr() ? "true" : "false")
         // channels whose lag calibration finds no correlation peak (8092 status: same field)
         + ",\"lag_no_peak\":" + lag_no_peak_json()
+        // sets dropped at L2-raw since the start (8092 status: same field)
+        + ",\"raw_sets_dropped\":" + std::to_string(l2_raw_dropped_sets.load(std::memory_order_relaxed))
         // the suite's version (core/version_info.hpp): the page's footer line
         + ",\"version\":" + appver::json()
         // the station's identity (8092 status: same object): the tab title,
         // favicon, badge and band (docs/dev/station-identity.md)
         + ",\"station\":" + station::json();
-    {
-        // Last calibration check (periodic or Check Calibration)
-        static const char* const results[] = {"none", "ok", "drifted", "no_verdict"};
-        const int r = std::clamp(last_cal_check_result.load(std::memory_order_relaxed), 0, 3);
-        char nums[64];
-        std::snprintf(nums, sizeof(nums), ",\"lag\":%.3f,\"phase\":%.2f",
-                      last_cal_check_lag.load(std::memory_order_relaxed),
-                      last_cal_check_phase.load(std::memory_order_relaxed));
-        s += std::string(",\"cal_check\":{\"result\":\"") + results[r] + "\"" + nums +
-             ",\"running\":" + ((cal_check_running.load() || calibration_check_requested.load()) ? "true" : "false") + "}";
-    }
+    // Last calibration check (periodic or Check Calibration; 8092 status: same object)
+    s += ",\"cal_check\":" + cal_check_json();
 
     // Tunable RF range for the frequency box (depends on --wideband).
     uint64_t rf_min, rf_max;
@@ -189,10 +186,19 @@ static std::string build_state_message() {
     if (kerberos_mode.load(std::memory_order_relaxed)) {
         s += ",\"kerberos_sw\":";
         s += kerberos_sw_mode.load(std::memory_order_relaxed) ? "true" : "false";
+    }
+    // Manual calibration (plain --kerberos, calibration_mode manual): the
+    // state for the banner; the mode and the manual workflow always (the
+    // same fields as the 8092 status; docs/dev/manual-calibration.md)
+    if (manual_cal_only()) {
         s += ",\"calibration_state\":\"";
-        s += kerberos_calibration_state();
+        s += manual_calibration_state();
         s += "\"";
     }
+    s += manual_cal_status_fields();
+    // Whether the Restart button can work (a supervisor restarts heimdall)
+    s += ",\"restart_available\":";
+    s += supervisor_restart_code() ? "true" : "false";
 
     // Forward (S2P) phase compensation state.
     s += ",\"fwd_comp_enabled\":";
@@ -351,6 +357,11 @@ void web_server_main(CorrelationResult& correlation_result, FFTProcessingControl
                         std::cout << "FFT: Enabled" << std::endl;
                     }},
                     {"FFT_DISABLE", [&fft_control]() {
+                        // a manual step reads the correlation (restored after it)
+                        if (manual_step_running() != ManualStep::NONE) {
+                            std::cerr << "FFT: disable refused - a manual calibration step is running" << std::endl;
+                            return;
+                        }
                         std::lock_guard<std::mutex> lock(fft_control.control_mutex);
                         fft_control.fft_enabled = false;
                         fft_control.auto_disabled = false;
@@ -467,6 +478,51 @@ void web_server_main(CorrelationResult& correlation_result, FFTProcessingControl
                     }}
                 };
             
+                // Restart heimdall (the Calibration card's Restart button;
+                // core/restart.hpp, the same as the control port's "restart"):
+                // the dongles reopen with fresh sample lags. The sender gets
+                // "RESTART_REPLY:{ok, message}"; then the socket closes and
+                // the page reconnects to the new process.
+                if (message == "RESTART") {
+                    const bool ok = request_supervised_restart("web UI");
+                    ws->send(std::string("RESTART_REPLY:{\"ok\":") + (ok ? "true" : "false") +
+                             ",\"message\":\"" + (ok ? "restarting" : RESTART_REFUSED_REASON) + "\"}", uWS::TEXT);
+                    return;
+                }
+
+                // Manual calibration (docs/dev/manual-calibration.md): set and
+                // run only over 8092 (kraken_doa's Educational mode - the 8070
+                // page has no manual-mode controls since 2026-12-22). In manual
+                // mode the noise switch, Full Recalibration and Check
+                // Calibration go through here (the step's rules); the sender
+                // gets "CAL_REPLY:{ok, message}" at once, every page a STATE.
+                {
+                    std::string why, msg;
+                    bool handled = true;
+                    if (message == "CHECK_CAL" && lag_shift_active()) {
+                        why = "a lag shift is running";
+                    } else if (manual_calibration_mode() &&
+                               (message == "BIAS_TEE_ENABLE" || message == "BIAS_TEE_DISABLE")) {
+                        why = manual_cal_set_noise(message == "BIAS_TEE_ENABLE", msg);
+                    } else if (manual_calibration_mode() && (message == "FORCE_RECAL" || message == "RESET_LAG_COMPENSATION")) {
+                        why = manual_cal_start_step(ManualStep::FULL, msg);
+                    } else if (manual_calibration_mode() && message == "CHECK_CAL" &&
+                               manual_step_running() != ManualStep::NONE) {
+                        why = "a calibration step is running";
+                    } else {
+                        handled = false;
+                    }
+                    if (handled) {
+                        if (!why.empty())
+                            std::cerr << "Web: " << std::string(message).substr(0, 40) << " refused - " << why << std::endl;
+                        ws->send("CAL_REPLY:{\"ok\":" + std::string(why.empty() ? "true" : "false") +
+                                 ",\"message\":\"" + json_escape(why.empty() ? msg : why) + "\"}", uWS::TEXT);
+                        if (global_app)
+                            static_cast<uWS::App*>(global_app)->publish("broadcast", build_state_message(), uWS::TEXT, false);
+                        return;
+                    }
+                }
+
                 // Check for SDR settings
                 if (message.find("SDR_SETTINGS:") == 0) {
                     auto json_part = message.substr(13);

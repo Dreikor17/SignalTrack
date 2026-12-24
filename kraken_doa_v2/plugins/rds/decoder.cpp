@@ -990,12 +990,8 @@ KRAKEN_PLUGIN(RdsDecoder,
               {.id = "rds",
                .name = "RDS / RBDS + SCA (FM broadcast)",
                .category = "Broadcast & cellular",
-               .description = "Wideband FM broadcast subcarriers: RDS / RBDS on 57 kHz (PI, call sign, PS, programme "
-                              "type, RadioText, RT+, eRT, Long PS, clock time, alternative frequencies, country, EON, "
-                              "ODAs / TMC / DAB links), RDS2 streams, the pilot and every SCA subcarrier (FM audio - "
-                              "reading services, background music -, FSK data, DARC). Listen plays an SCA's audio, or "
-                              "the main programme in mono. A DoA per station (PI). VFO 240 kHz for RDS, 400 kHz for "
-                              "SCA at 92 kHz",
+               .description = "FM broadcast data: RDS / RBDS (station name, programme type, RadioText, clock) and"
+                              " SCA subcarriers; a DoA per station. VFO 240 kHz for RDS, 400 kHz for SCA",
                .version = "1.0",
                .sample_rate = 0,
                .min_vfo_rate = 150000,
@@ -1003,7 +999,7 @@ KRAKEN_PLUGIN(RdsDecoder,
                .options = {{"audio", "Audio", "auto",
                             "auto=Auto (an SCA with audio, else the main programme)|main=Main programme (mono)|"
                             "sca=Strongest SCA only|67=SCA 67 kHz|92=SCA 92 kHz|other=SCA at the frequency below",
-                            "What Listen (Demod Digital) plays: an SCA subcarrier's FM audio, or the station's main "
+                            "What Demod Digital plays: an SCA subcarrier's FM audio, or the station's main "
                             "programme in mono (8 kHz)"},
                            {"sca_khz", "SCA kHz", "", "",
                             "The subcarrier frequency in kHz (20-99) when Audio is 'SCA at the frequency below'"},

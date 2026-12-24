@@ -52,6 +52,7 @@
 // the calls with voice VFOs of their own (see TrunkChannel below).
 // See plugins/SDK.md for the full guide and kraken_dsp.hpp for DSP helpers.
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -64,6 +65,38 @@
 namespace kp {
 
 using cf = std::complex<float>;
+
+// How long kraken_doa keeps a VFO's stream (every antenna's samples) for the
+// PACKETS its decoder reports (Talker::packet): STREAM_DEFAULT_S, unless the
+// plugin asked for more (Host::keep_stream) and the host granted it. A packet
+// is cut from that stream when its report arrives, so its start must still be
+// in it then. The plugin's Host::time() trails the host's newest sample by the
+// samples queued for it - up to ~1 s in the host's queue plus ~1 s in the
+// pipe - so a packet may start at most stream_reach() before Host::time():
+// STREAM_DEFAULT_REACH_S of the default stream (1.25 s: what plugins have
+// always used), a grant less STREAM_MARGIN_S.
+constexpr double STREAM_DEFAULT_S = 1.5;
+constexpr double STREAM_DEFAULT_REACH_S = 1.25;
+constexpr double STREAM_MARGIN_S = 2.0;   // (the receiver's lead: its queue for the plugin, the pipe, the channel filter)
+// What the host grants (both kraken_doa and the offline host use this rule):
+// at most STREAM_KEEP_MAX_S, within STREAM_KEEP_BYTES per VFO - the stream is
+// kept as 16-bit I/Q, 4 bytes per sample and antenna: 30 s at 24 kHz with 5
+// antennas is 14.4 MB -, nothing above STREAM_KEEP_MAX_RATE (a wider VFO keeps
+// its default stream). 0 = no grant: the default stream.
+constexpr double STREAM_KEEP_MAX_S = 30;
+constexpr double STREAM_KEEP_BYTES = 24.0 * 1048576;
+constexpr double STREAM_KEEP_MAX_RATE = 500e3;
+inline double stream_grant(double want_s, double rate_hz, int antennas, double bytes = STREAM_KEEP_BYTES) {
+    if (!(want_s > STREAM_DEFAULT_S) || !(rate_hz > 0) || rate_hz > STREAM_KEEP_MAX_RATE || antennas < 1) return 0;
+    const double fit = bytes / (4.0 * rate_hz * antennas);
+    const double g = std::min(std::min(want_s, STREAM_KEEP_MAX_S), std::floor(fit * 10) / 10);   // 0.1 s steps
+    return g > STREAM_DEFAULT_S ? g : 0;
+}
+// How far back from Host::time() a packet may start, the stream kept being
+// kept_s (0 / <= STREAM_DEFAULT_S = the default stream)
+inline double stream_reach(double kept_s) {
+    return kept_s > STREAM_DEFAULT_S ? std::max(STREAM_DEFAULT_REACH_S, kept_s - STREAM_MARGIN_S) : STREAM_DEFAULT_REACH_S;
+}
 
 // A setting the panel shows for this decoder (sent with Decoder::option()).
 // choices "" = free text, else "value=Label|value=Label|..." (a list).
@@ -80,6 +113,16 @@ using cf = std::complex<float>;
 // AI assistant gets back) and the panel shows only the entries' labels. def
 // and choices are ignored. Output decoded with an entry goes inside a
 // PrivateScope (below). plugins/SDK.md "Secret options and private output".
+// group, advanced, when: how the panel arranges the options (plugins/SDK.md
+// "Option groups, the Settings panel, live option state"). group: a heading
+// (<= 32 bytes of text, "" = none) - options with the same group are drawn
+// together, where the group's first option is; on / off options ("0=Off|1=On")
+// of a group that is not advanced become one strip of chips labelled with the
+// group's name. advanced: drawn in the decoder's Settings panel instead of the
+// row, under its group's heading. when: "key=value[|value...]" (key = another
+// of this plugin's options): the control is drawn only while that option's
+// value (its default when unset) is one of the values ("" = always). A
+// kraken_doa or page from before them draws the option in the row as usual.
 struct Option {
     const char* key = "";           // [a-z0-9_], <= 32 chars
     const char* label = "";
@@ -88,6 +131,22 @@ struct Option {
     const char* help = "";
     bool hidden = false;            // (last: existing {key, label, def, choices, help} still compile)
     bool secret = false;            // (after hidden: {..., help, hidden} still compiles)
+    const char* group = "";         // (after secret: every older initializer still compiles)
+    bool advanced = false;
+    const char* when = "";
+};
+
+// What an option's control shows right now (Host::option_state): set at run
+// time by the plugin, kept by the host per option, drawn by the page over the
+// declaration. state "" = normal, "inactive" = set but without effect now
+// (drawn dimmed, still clickable), "hidden" = not drawn now (any other text =
+// ""); badge: a short count / word shown on the control ("6"); note: added to
+// the control's tip ("on the G1 band"). Limits in kp::wire (OPTION_BADGE_MAX,
+// OPTION_NOTE_MAX); text is kept as kp::wire::clean_text leaves it
+struct OptionState {
+    std::string state;
+    std::string badge;
+    std::string note;
 };
 
 // One entry of a secret option (Decoder::secrets): the name the user gave it
@@ -317,7 +376,7 @@ struct Info {
     // to this frequency with the narrowest bandwidth >= min_vfo_rate; the VFO
     // is then drawn as a single line and can't be dragged (e.g. ADS-B 1090 MHz)
     double fixed_freq_hz = 0;
-    bool voice = false;             // decodes voice (Host::audio): the panel offers "Listen"
+    bool voice = false;             // decodes voice (Host::audio): played with Demod "Digital"
     bool messages = false;          // sends free-text messages (Host::message): addresses in them become incidents
     bool talkers = false;           // reports who transmits (Host::talker): the DoA can be split per radio
     // true: like fixed_freq_hz, but the tuner stays where the user put it -
@@ -365,6 +424,17 @@ struct Info {
     // decoder on each granted channel for the length of the call. Shown in
     // the plugin list; set it when the plugin sends grants or calls
     bool trunking = false;
+    // true: Decoder::gap() tells the plugin of the samples the host dropped before a block (its
+    // pipe was full: the plugin fell behind). A host from before it never calls gap(); so does a
+    // host for a plugin that leaves this false (it never sees the message)
+    bool gaps = false;
+    // true: valid() marks that a signal is there - a tone, a carrier with an
+    // ID, a pattern - not frames that passed a check code (CRC / FEC). In
+    // Auto detect such a plugin yields to a checked one with two frames in
+    // the window (or one, if that one already leads): a false claim can't
+    // hold the VFO. Nothing else changes (squelch, DoA spans, talkers, the
+    // plugin chosen by hand). An older host ignores it (analog_id)
+    bool presence_only = false;
 };
 
 // --- Trunked systems ------------------------------------------------------
@@ -513,6 +583,19 @@ public:
     // Seconds of input processed so far (sample clock - deterministic in
     // offline tests, unlike the wall clock)
     virtual double time() const = 0;
+    // true while the samples process() / process_multi() get are heimdall's
+    // noise source (a calibration burst: the antennas are switched off), or
+    // the moments right after a retune - broadband noise that is no signal.
+    // A decoder that measures the band itself (the gnss plugin's jamming
+    // monitor) ignores them. Always false offline and in an older host
+    virtual bool calibrating() const { return false; }
+    // true when the input arrives in real time - the live host, kraken_doa's debug playback, the
+    // offline host's --realtime / --cpu-pace; false for a file read as fast as the plugin takes it
+    // (the offline host without those, kraken_doa's offline engine - digi_test - wire REALTIME 0):
+    // there is nothing to keep up with, and a plugin that sheds work under CPU load (the gnss
+    // plugin's governor) stays off - an offline result must not depend on what else the machine
+    // runs. True in an older host
+    virtual bool realtime() const { return true; }
     // The rate process() / process_multi() get (Hz): Info::sample_rate, or
     // the VFO's rate for a plugin that declares 0 - known from the
     // constructor on. NAN = an older host
@@ -561,6 +644,24 @@ public:
     // Forget a talker now (its bearing, history and row in the 📡 DF list) -
     // e.g. ism drops its unknown devices when the user turns them off
     virtual void talker_forget(const std::string& id) { (void)id; }
+    // Ask the host to keep the VFO's stream about `seconds` long for your
+    // packets (Talker::packet) instead of STREAM_DEFAULT_S: for a decoder that
+    // learns WHO sent a long signal only at its end (an FM fox's callsign after
+    // a 15 s tune) and then reports packets for all of it. Once is enough (the
+    // constructor is fine); it stands until the process ends; <= 1.5 withdraws
+    // it. The host grants what stream_grant() allows for the VFO's rate and
+    // antennas (and its memory) and tells the plugin: stream_reach_s() follows
+    // the grant. Costs memory (14.4 MB for 30 s at 24 kHz, 5 antennas) and is
+    // kept for as long as the request stands - ask only if you use it. An older
+    // host ignores the request: stream_reach_s() stays at the default.
+    virtual void keep_stream(double seconds) { (void)seconds; }
+    // How far before Host::time() a packet you report now may start (seconds):
+    // STREAM_DEFAULT_REACH_S (1.25) until the host granted a longer stream,
+    // then stream_reach(grant) - the grant less the samples queued for you.
+    // A packet starting further back is dropped by the host (too late, its
+    // samples gone). It can change at any time (a new VFO rate or antenna
+    // count, a restart): read it when you send, don't cache it.
+    virtual double stream_reach_s() const { return STREAM_DEFAULT_REACH_S; }
     // The receiver's location (sidebar → Station Information), if it has one:
     // a reference for local position decoding, distances, range checks
     virtual bool station(double* lat, double* lon) const { (void)lat; (void)lon; return false; }
@@ -613,6 +714,19 @@ public:
     virtual void option_choices(const std::string& key, const std::vector<std::pair<std::string, std::string>>& choices) {
         (void)key;
         (void)choices;
+    }
+    // What one of Info::options' controls shows right now (see OptionState):
+    // dimmed while it has no effect ("inactive" + a note saying why), not drawn
+    // ("hidden"), a badge with a live count. key = one of your declared, non-secret
+    // options (others are dropped, by both ends). Replaces the option's previous
+    // state; an all-empty OptionState = back to normal. Call it whenever you like:
+    // the SDK sends only a change (an identical repeat is dropped) - but not more
+    // than about once per option per second. The host forgets every state when
+    // the plugin restarts and on reset() (a retune) - set them again then. An
+    // older host ignores it (the controls stay as declared)
+    virtual void option_state(const std::string& key, const OptionState& s) {
+        (void)key;
+        (void)s;
     }
     // Ask the host to retune so that rf_hz is at 0 Hz of the input (Info::tunes
     // plugins only): in coherent mode the receiver retunes - every VFO on it
@@ -689,6 +803,16 @@ public:
     virtual void process_array(const ArrayBlock& b) { (void)b; }
     // Drop all state (VFO retuned / decoder restarted)
     virtual void reset() {}
+    // Info::gaps plugins: n samples (per antenna, at Info::sample_rate) were dropped between the
+    // last block and the next one - the host's pipe to the plugin was full, its queue dropped a
+    // block, kraken_doa dropped packets before the decimation, or heimdall told sets missing
+    // (8091 phase_state bits 16-31: its conversion fell behind, a flush, a slow connection).
+    // Called before the first block after the cut; several cuts in a row may come as one count,
+    // or as calls one after another with no block between them (add them up). host.time()
+    // doesn't count them (it is the input processed). Not covered: a heimdall before 2026-12-16
+    // (it tells nothing), the packets kraken_doa skips while heimdall retunes, the part of a
+    // heimdall L1 flush that never became a set
+    virtual void gap(uint64_t n) { (void)n; }
     // An option: "verbose" = "0"|"1", or one of Info::options ("" = default)
     virtual void option(const std::string& key, const std::string& value) { (void)key; (void)value; }
     // The entries of one of Info::options with secret = true: all of them,
@@ -755,6 +879,20 @@ constexpr uint32_t SAMPLES_ARRAY = 9;
 // are dropped (both ends check). Never sent to a plugin the AI assistant
 // changed and the user has not trusted
 constexpr uint32_t SECRETS = 10;
+// 1 byte 0 / 1: the samples that follow are calibration noise (Host::calibrating);
+// sent when it changes. Plugins of an older SDK ignore it. (10 on the gnss
+// branch until main took 10 for SECRETS, 2026-12-14)
+constexpr uint32_t CAL = 11;
+// uint64 n: the samples (per antenna, at the plugin's input rate) the host dropped before the
+// next SAMPLES / SAMPLES_MC block (Decoder::gap). Sent only to a plugin whose --info says
+// "gaps":true; SAMPLES_ARRAY keeps its own gap flag. Taken host -> plugin numbers: 1-13
+// (SAMPLES 1 .. RF 7, SAMPLES_MC 8, SAMPLES_ARRAY 9, SECRETS 10, CAL 11, GAP 12, REALTIME 13);
+// 14-15 free; plugin -> host from 16
+constexpr uint32_t GAP = 12;
+// 1 byte 0 / 1: the samples arrive in real time (Host::realtime). A host that feeds them as fast
+// as the plugin reads (kraken_doa's offline engine, digi_test) sends 0 after the start; the live
+// host sends nothing (no message = 1). Plugins of an older SDK ignore it
+constexpr uint32_t REALTIME = 13;
 // plugin -> kraken_doa
 constexpr uint32_t FACT = 16;          // key '\0' value ("" value = remove)
 constexpr uint32_t EVENT = 17;         // float32 dedup_s, text
@@ -853,9 +991,27 @@ constexpr uint32_t PRIVATE = 49;
 constexpr size_t SECRET_LABEL_MAX = 64;     // bytes, valid UTF-8 without control characters (clean_text)
 constexpr size_t SECRET_VALUE_MAX = 1024;   // bytes, printable ASCII (0x20..0x7E)
 constexpr size_t SECRETS_MAX = 16;          // entries per secret option
+// seconds wanted (decimal text, "0" = withdrawn): Host::keep_stream. kraken_doa
+// answers with the OPTION "stream_kept=S" (seconds of stream it keeps for the
+// VFO's packets now, 0 = none yet / the default) - again whenever it changes.
+// Hosts before it ignore the type and answer nothing: the plugin keeps the
+// default reach
+constexpr uint32_t STREAM_KEEP = 50;
+// key '\0' state '\0' badge '\0' note: Host::option_state (a reader ignores
+// fields after these). Only for a declared, non-secret option; sent on change.
+// Hosts before it ignore the type
+constexpr uint32_t OPTION_STATE = 51;
+// Host::option_state limits (both ends enforce them: option_state_clean)
+constexpr size_t OPTION_BADGE_MAX = 12;     // bytes of clean_text
+constexpr size_t OPTION_NOTE_MAX = 160;     // bytes of clean_text
+// kp::Option: the options of a plugin kraken_doa takes (the rest are dropped),
+// a group's bytes of clean_text, a when's bytes (else "" = always)
+constexpr size_t OPTIONS_MAX = 48;
+constexpr size_t OPTION_GROUP_MAX = 32;
+constexpr size_t OPTION_WHEN_MAX = 256;
 // limits (both ends enforce them: the plugin side cuts / drops, kraken_doa
 // checks everything again): bytes, cut at a character boundary
-constexpr size_t TRUNK_KEY_MAX = 48;       // TrunkSystem::key ([A-Za-z0-9._-], others -> '_')
+constexpr size_t TRUNK_KEY_MAX = 48;      // TrunkSystem::key ([A-Za-z0-9._-], others -> '_')
 constexpr size_t TRUNK_TEXT_MAX = 64;      // TrunkSystem::name / site
 constexpr size_t TRUNK_NAME_MAX = 32;      // TrunkChannel::name
 constexpr size_t TRUNK_ID_MAX = 32;        // Grant / Call target, source; Grant::decoder
@@ -865,12 +1021,13 @@ constexpr size_t TRUNK_OPTION_VALUE_MAX = 100;   // no control characters
 constexpr int TRUNK_SLOT_MAX = 15;         // slot -1..15
 constexpr double TRUNK_FREQ_MAX_HZ = 6e9;  // freq_hz / uplink_hz in (0, 6 GHz] as sent ("%.1f"), else NAN
 // (raw_wanted() is the OPTION "log_raw=0|1" kraken_doa sends; video_wanted()
-// the OPTION "video_wanted=0|1" it sends to Info::video plugins - 1 until then)
+// the OPTION "video_wanted=0|1" it sends to Info::video plugins - 1 until then;
+// stream_reach_s() follows the OPTION "stream_kept=S", the answer to STREAM_KEEP)
 
 // The OPTION keys the host sends itself (Host::verbose, raw_wanted,
-// video_wanted): never a plugin's own option - a Grant's options drop them
-// (both ends)
-inline constexpr const char* HOST_OPTIONS[] = {"verbose", "log_raw", "video_wanted"};
+// video_wanted, stream_reach_s): never a plugin's own option - a Grant's
+// options drop them (both ends)
+inline constexpr const char* HOST_OPTIONS[] = {"verbose", "log_raw", "video_wanted", "stream_kept"};
 inline bool host_option(const std::string& key) {
     for (const char* k : HOST_OPTIONS)
         if (key == k) return true;
@@ -923,5 +1080,36 @@ inline bool secret_value_ok(const std::string& value) {
     for (unsigned char c : value)
         if (c < 0x20 || c > 0x7E) return false;
     return true;
+}
+
+// An OptionState within the limits, as both ends keep it: a state other than
+// "inactive" / "hidden" is "", badge and note through clean_text (control
+// characters dropped, cut at a character boundary)
+inline OptionState option_state_clean(const OptionState& in) {
+    OptionState s;
+    s.state = in.state == "inactive" || in.state == "hidden" ? in.state : "";
+    s.badge = clean_text(in.badge, OPTION_BADGE_MAX);
+    s.note = clean_text(in.note, OPTION_NOTE_MAX);
+    return s;
+}
+
+// kp::Option::key's rule: [a-z0-9_], 1..32
+inline bool option_key_ok(const std::string& k) {
+    if (k.empty() || k.size() > 32) return false;
+    for (char c : k)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) return false;
+    return true;
+}
+
+// kp::Option::when as kraken_doa takes it: "key=value[|value...]", key by
+// option_key_ok, at least one value, no control characters, at most
+// OPTION_WHEN_MAX bytes - else "" (always drawn). (kraken_doa also drops one
+// whose key is none of the plugin's options)
+inline std::string option_when_clean(const std::string& w) {
+    const size_t eq = w.find('=');
+    if (w.size() > OPTION_WHEN_MAX || eq == std::string::npos || eq + 1 >= w.size() || !option_key_ok(w.substr(0, eq)) ||
+        clean_text(w, w.size()) != w)
+        return "";
+    return w;
 }
 }  // namespace kp::wire
