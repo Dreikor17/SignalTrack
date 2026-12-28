@@ -1,4 +1,5 @@
 #include "control_handler.hpp"
+#include "load_guard.hpp"
 #include "sweep.hpp"
 #include "wb_board.hpp"
 #include "playback.hpp"
@@ -396,6 +397,7 @@ static bool is_replayed_command(string_view msg) {
         "BEAMFORMING_MODE:", "MANUAL_STEERING:", "STEERING_ANGLE:",
         "MVDR_DIAGONAL_LOADING:",
         "BIN_DOA:",   // 🎨 bearing spectrum
+        "LOAD_SAVE:",   // load saving
         "EDU_DOA:",   // Educational mode (all DoA estimators)
         "EDU_SMOOTH:",   // Educational: ULA spatial smoothing
         "CW_PITCH:", "CW_WIDTH:",   // the CW demod's BFO pitch and filter
@@ -1783,8 +1785,9 @@ void ControlHandler::handle_message_impl(string_view message) {
         broadcast(json.str());
     }
     else if (message.starts_with("MVDR_SNAPSHOTS:")) {
-        size_t snapshots = static_cast<size_t>(parse_int(message, 15));
-        decimator_manager.setMVDRSnapshotLengthAll(snapshots);
+        const int snapshots = std::clamp(parse_int(message, 15), 64, 4096);  // the beamformer's own clamp
+        decimator_manager.setMVDRSnapshotLengthAll(static_cast<size_t>(snapshots));
+        set_applied("MVDR_SNAPSHOTS:", snapshots, 0);
 
         stringstream json;
         json << "{\"mvdr_config\":{\"snapshot_length\":" << snapshots << "}}";
@@ -2958,6 +2961,12 @@ void ControlHandler::handle_message_impl(string_view message) {
         if (pitch) FMDemodulatorRobust::set_cw(static_cast<float>(r), FMDemodulatorRobust::cw_width());
         else FMDemodulatorRobust::set_cw(FMDemodulatorRobust::cw_pitch(), static_cast<float>(r));
         set_applied(pitch ? "CW_PITCH:" : "CW_WIDTH:", static_cast<double>(r), 0);
+    }
+    else if (message.starts_with("LOAD_SAVE:")) {
+        // Load saving on / off (load_guard.hpp; persisted, replayed); its state is in system_status.load
+        const string_view v = message.substr(10);
+        if (v != "0" && v != "1") throw CommandRejected("format: LOAD_SAVE:0|1");
+        loadguard::set_enabled(v == "1");
     }
     else if (message.starts_with("BIN_DOA:")) {
         // 🎨 Bearing spectrum on / off (bin_doa.hpp; persisted, replayed);

@@ -34,6 +34,10 @@
 
 namespace dig {
 
+// A debug playback waits for its decoders, however slow they are: it runs slower instead of cutting
+// their input (KRAKEN_DOA_PLAYBACK_WAIT=0: it doesn't)
+inline std::atomic<bool> wait_for_plugins{false};
+
 class Engine;   // plugin processes + front end (digital_decoder.cpp)
 class DigitalDecoder;
 
@@ -195,6 +199,7 @@ struct AuxStream {
     size_t n = 0;
     double pos = 0;                                // VFO stream position of x[0] (the cascades' delays taken off)
     const std::complex<int16_t>* mc = nullptr;     // every antenna x MC_SCALE (StreamWant::mc), null = none
+    std::vector<std::complex<int16_t>>* mc_take = nullptr;   // push(): mc's own vector, taken instead of copied (null = copy)
     int mc_m = 0;
 };
 
@@ -274,8 +279,10 @@ public:
     // its internal streams still go - they must stay continuous.
     // cal: the block is heimdall's noise-source calibration (or the retune
     // hold), not the antennas - the plugins learn it as kp::Host::calibrating()
+    // mc is taken, not copied (48 MB a second at 2.4 MHz and five antennas): the caller's vector
+    // comes back as another one, of any size and content
     void push(const std::complex<float>* x, size_t n, float rate_hz, double rf_hz, uint64_t pos = NO_POS,
-              const std::complex<int16_t>* mc = nullptr, int mc_m = 0, int bw_hz = 0, const AuxStream* aux = nullptr,
+              std::vector<std::complex<int16_t>>* mc = nullptr, int mc_m = 0, int bw_hz = 0, const AuxStream* aux = nullptr,
               size_t naux = 0, bool cal = false);
     // the pipeline lost n samples of this VFO's stream (at its rate: packets dropped before the
     // decimation, or heimdall told them missing) before the next block it pushes - a kp::Info::gaps
@@ -451,6 +458,11 @@ private:
     double queued_s_ = 0;   // seconds queued (QUEUE_MAX_SECONDS)
     double lost_pending_ = 0, lost_pos_pending_ = 0;   // (q_mu_) for the next VFO block queued
     void enqueue(Block&& b);
+    // Finished blocks, for the next push: at 2.4 MHz with every antenna two new blocks a packet
+    // are 67 MB/s of fresh pages. A backlog's further ones go back to the system (main.cpp, mallopt)
+    static constexpr size_t MAX_SPARE = 2;
+    std::vector<Block> spare_;   // (q_mu_)
+    Block take_block();          // an empty block, with a finished one's memory if there is one
     std::atomic<uint64_t> dropped_{0};
     bool stop_ = false;
     std::thread worker_;

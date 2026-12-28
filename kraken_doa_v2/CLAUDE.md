@@ -179,7 +179,8 @@ Sandboxes and secrets
 
 ## Testing a change
 
-No automated suite in the repo; the harness is `tools/pagetest/` (read its
+`tests/run.py` (`tests/README.md`): the page, bearings, HTTP routes, every
+decoder signal. For a test of your own the harness is `tools/pagetest/` (read its
 README), the tests themselves go in the job's scratch directory (not
 committed):
 - A TEST receiver: any build, started by `tools/pagetest/stack.py` on a
@@ -216,6 +217,7 @@ committed):
 | GPS bridge: a USB GPS on Windows (`GPS_CONNECT:`, `GPS_PORTS`; never at launch) (added in the Dreikor17 fork) | `gps-bridge.md` |
 | Power-line noise (arcing) plugin: sparks locked to the mains -> numbered sources, each a talker (added in the Dreikor17 fork) | `plugin-powerline.md` |
 | Spectrum views (FFT type 7), Data rate (`NET_STATS:`), waterfall recolour, PNG export | `spectrum-views.md` |
+| WebRTC: the live data over UDP (`RTC_OFFER:` / `RTC_ON:` / `RTC_OFF`, Setup Settings → Connection) | `webrtc.md` |
 | Noise floor; bearing spectrum (type 9, `BIN_DOA:`) | `noise-floor.md`, `bearing-spectrum.md` |
 | Educational mode (Bartlett / Capon / MEM beside MUSIC, `EDU_DOA:`, the type 3 trailer) | `educational-doa.md` |
 | Signal ID (classifier, training, `SIGCLASS:`; in sweep mode looks on a held round: `set_sweep_look`, rules R1 - R12, the message's `sweep` key); the Bands bar | `signal-classifier.md` |
@@ -223,6 +225,7 @@ committed):
 | FFT (pffft); liquid-dsp | `fft-pffft.md`, `liquid-dsp.md` |
 | Digital decoders (engine, AFC, tabs, tables); plugins (process model, registry); digital voice | `digital-decoders.md`, `decoder-plugins.md`, `digital-voice.md` |
 | Decoder secrets (private-channel keys, `DIGITAL_SECRET:`) | `decoder-secrets.md` |
+| Beamformer: modes, steering, its squelch | `beamformer.md` |
 | Digital squelch; fixed-frequency decoders; DoA per talker | `digital-squelch.md`, `fixed-frequency-decoders.md`, `doa-per-talker.md` |
 | One file per plugin: acars, vdl2, adsb, ais, ism, lora, pagers, rds, dab, radiosonde, flarm, dtv, cells (LTE / 5G), radar, ssr1030, uat, dme, ils, analog-id, beacon406, beacon121, wildlife, inmarsat-c, inmarsat-aero, morse, m17, gnss (every constellation; jamming / spoofing monitor), analogtv, tempest (+ `tempest-deep-plan.md`) | `plugin-<id>.md` |
 | Plugin video frames | `plugins/SDK.md` *Video frames* |
@@ -242,6 +245,7 @@ committed):
 | Send IQ to KrakenRF (`SUBMIT_*`) | `send-iq.md` |
 | Decoder data log; Voice to Text | `decoder-log.md`, `voice-to-text.md` |
 | AI assistant; web mapper | `ai-assistant.md`, `web-mapper.md` |
+| Load saving: a computer that can't keep up (`LOAD_SAVE:`, 8091 flag 0x8000, heimdall's catch-up priority) | `load-saving.md` |
 | HTTPS certificate | `https-certificate.md` |
 | Restart / Shut down; a Pi's WiFi country; Update; antenna bias tees | `power.md`, `wifi-country.md`, `update.md`, `bias-tees.md` |
 | Hot paths, DC correction, MUSIC gates (`DOA_DEBUG:`), common issues | `reference.md` |

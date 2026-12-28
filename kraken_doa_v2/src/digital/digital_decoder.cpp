@@ -356,7 +356,7 @@ public:
             r.array_rate = rate;
             send_settings(r);
             const size_t per = (MAX_PAYLOAD - 32) / (4 * static_cast<size_t>(m));
-            const size_t backlog = sync_io_ ? SIZE_MAX : static_cast<size_t>(rate) * 4 * static_cast<size_t>(m);   // ~1 s
+            const size_t backlog = whole_input() ? SIZE_MAX : static_cast<size_t>(rate) * 4 * static_cast<size_t>(m);   // ~1 s
             for (size_t a = 0; a < n; a += per) {
                 const size_t k = std::min(per, n - a);
                 float mx = 1e-9f;
@@ -393,7 +393,7 @@ public:
                 r.array_next = at + k;
             }
             auto handler = [this, i](uint32_t type, const char* pp, size_t len) { on_message(i, type, pp, len); };
-            if (sync_io_) r.proc->flush_blocking(handler, 60000);
+            if (whole_input()) r.proc->flush_blocking(handler, 60000);
             else r.proc->poll(handler);
         }
         housekeeping();
@@ -634,8 +634,8 @@ public:
         std::lock_guard<std::mutex> lk(st_mu_);
         Status s;
         s.detected = detected_;
-        s.offset_hz = afc_hz_ + residual_hz_;
-        s.rate = in_rate_;
+        s.offset_hz = shown_offset_.load(std::memory_order_relaxed);
+        s.rate = shown_rate_.load(std::memory_order_relaxed);
         int64_t t = now_ms();
         for (const auto& kv : totals_) s.frames[kv.first] = {0, kv.second};
         for (const auto& v : valid_)
@@ -653,6 +653,7 @@ private:
     Report& report_;
     DigitalDecoder* owner_;
     const bool sync_io_;
+    bool whole_input() const { return sync_io_ || wait_for_plugins.load(std::memory_order_relaxed); }
     const bool streams_on_;            // the caller makes internal streams (DigitalDecoder::internal_streams)
     Mode mode_ = Mode::OFF;
     std::string plugin_;
@@ -664,6 +665,7 @@ private:
     int64_t check_ms_ = 0;
 
     float in_rate_ = 0;
+    std::atomic<float> shown_rate_{0}, shown_offset_{0};   // for status(), as of the last housekeeping()
     double rf_hz_ = 0;
     uint64_t next_pos_ = 0;            // VFO stream position after the last block
     double nco_phase_ = 0;
@@ -973,7 +975,10 @@ private:
                 r.ny = static_cast<unsigned int>(k);
                 continue;
             }
-            r.out.resize(static_cast<size_t>(std::ceil(k * r.rate / stream_rate(r.w))) + 64);
+            // (upsampling comes out in groups of 2^stages, up to about the ratio: 1 kHz to
+            // 2.4 MHz wrote 1920 samples past a slack of 64)
+            const double ratio = static_cast<double>(r.rate) / stream_rate(r.w);
+            r.out.resize(static_cast<size_t>(std::ceil(k * ratio) + 4.0 * ratio) + 64);
             // (liquid only reads its input, the parameter just isn't const)
             msresamp_crcf_execute(r.q, const_cast<std::complex<float>*>(in), static_cast<unsigned int>(k), r.out.data(), &r.ny);
             r.y = r.out.data();
@@ -1164,12 +1169,12 @@ private:
             r.proc->send(W_OPTION, kv.data(), kv.size(), 0);
             r.raw_sent = raw;
         }
-        // the offline engine (threaded = false: digi_test) feeds the plugin as fast as it reads -
-        // no real time to keep up with (kp::Host::realtime; the live host says nothing: true)
-        if (sync_io_ && r.realtime_sent != 0) {
-            const uint8_t b = 0;
+        // the offline engine (threaded = false: digi_test) and a debug playback feed the plugin as
+        // fast as it reads - no real time to keep up with (kp::Host::realtime; true until told)
+        if (const int rt = whole_input() ? 0 : 1; rt != (r.realtime_sent < 0 ? 1 : r.realtime_sent)) {
+            const uint8_t b = static_cast<uint8_t>(rt);
             r.proc->send(W_REALTIME, &b, 1, 0);
-            r.realtime_sent = 0;
+            r.realtime_sent = rt;
         }
         // calibration noise (kp::Host::calibrating): before the samples it concerns
         const int cal = cal_ ? 1 : 0;
@@ -1300,7 +1305,7 @@ private:
         if (mc && ny) {
             // every antenna: SAMPLES_MC = uint32 m + n x m complex int16 (the
             // stream's rate: step 1 on the VFO's own)
-            const size_t backlog = sync_io_ ? SIZE_MAX : static_cast<size_t>(r.prate()) * 4 * static_cast<size_t>(mc_m);
+            const size_t backlog = whole_input() ? SIZE_MAX : static_cast<size_t>(r.prate()) * 4 * static_cast<size_t>(mc_m);
             const size_t n = std::min<size_t>(mc_n, ny);
             for (size_t p = 0; p < n; p += PLUGIN_CHUNK) {
                 const size_t k = std::min<size_t>(PLUGIN_CHUNK, n - p);
@@ -1317,7 +1322,7 @@ private:
             }
             ny = 0;   // (sent)
         }
-        const size_t backlog = sync_io_ ? SIZE_MAX : static_cast<size_t>(r.prate()) * 8;   // 1 s
+        const size_t backlog = whole_input() ? SIZE_MAX : static_cast<size_t>(r.prate()) * 8;   // 1 s
         for (size_t p = 0; p < ny; p += PLUGIN_CHUNK) {
             size_t k = std::min<size_t>(PLUGIN_CHUNK, ny - p);
             if (!send_gap(r, backlog) || !r.proc->send(W_SAMPLES, y + p, k * sizeof(std::complex<float>), backlog)) {
@@ -1332,7 +1337,7 @@ private:
         while (r.pos_map.size() > 1 && r.pos_map.front().p0 + r.pos_map.front().n + keep < r.written)
             r.pos_map.pop_front();
         auto handler = [this, idx](uint32_t type, const char* p, size_t len) { on_message(idx, type, p, len); };
-        if (sync_io_) r.proc->flush_blocking(handler, 60000);
+        if (whole_input()) r.proc->flush_blocking(handler, 60000);
         else r.proc->poll(handler);
         check_exit(idx);
     }
@@ -1548,7 +1553,7 @@ private:
                 break;
             case W_TABLE_KEEP: {
                 const double s = strtod(std::string(p, std::min<size_t>(len, 32)).c_str(), nullptr);
-                if (is_finite_value(s)) report_.table_keep(r.id, static_cast<int64_t>(s * 1000));
+                if (is_finite_value(s)) report_.table_keep(r.id, static_cast<int64_t>(std::clamp(s, 0.0, 1e9) * 1000));
                 break;
             }
             case W_TABLE_DETAIL: {
@@ -2266,6 +2271,8 @@ private:
     }
 
     void housekeeping() {
+        shown_offset_.store(afc_hz_ + residual_hz_, std::memory_order_relaxed);
+        shown_rate_.store(in_rate_, std::memory_order_relaxed);
         heard_ = false;
         int64_t t = now_ms();
         std::string old, now;
@@ -2452,6 +2459,7 @@ void DigitalDecoder::set_mode(Mode m, const std::string& plugin) {
         if (changed) {
             // what is queued was captured for the previous selection
             queue_.clear();
+            spare_.clear();
             queued_s_ = lost_pending_ = lost_pos_pending_ = 0;
             selection_.fetch_add(1);
             reset_pending_.store(true);
@@ -2506,7 +2514,7 @@ void DigitalDecoder::deliver_talker(const TalkerSpan& s) {
 }
 
 void DigitalDecoder::push(const std::complex<float>* x, size_t n, float rate_hz, double rf_hz, uint64_t pos,
-                          const std::complex<int16_t>* mc, int mc_m, int bw_hz, const AuxStream* aux, size_t naux,
+                          std::vector<std::complex<int16_t>>* mc, int mc_m, int bw_hz, const AuxStream* aux, size_t naux,
                           bool cal) {
     // n = 0 with internal streams: the VFO has no samples this block (the
     // beamformer held them back) - its internal streams still go, so they
@@ -2527,7 +2535,7 @@ void DigitalDecoder::push(const std::complex<float>* x, size_t n, float rate_hz,
         naux = 0;
     }
     // the copies are made outside the queue's lock (the worker takes it per block)
-    Block b;
+    Block b = take_block();
     b.sel = sel;
     b.x.assign(x, x + n);
     b.rate = rate_hz;
@@ -2537,20 +2545,24 @@ void DigitalDecoder::push(const std::complex<float>* x, size_t n, float rate_hz,
     b.bw = bw_hz;
     b.cal = cal;
     b.dur = static_cast<double>(n) / rate_hz;
-    if (mc && mc_m >= 2) {
-        b.mc.assign(mc, mc + n * static_cast<size_t>(mc_m));
+    if (mc && mc_m >= 2 && mc->size() >= n * static_cast<size_t>(mc_m)) {
+        b.mc.swap(*mc);
         b.m = mc_m;
     }
-    if (aux && naux && internal_streams_) {
-        b.aux.resize(naux);
+    if (!aux || !internal_streams_) naux = 0;
+    b.aux.resize(naux);
+    if (naux) {
         for (size_t k = 0; k < naux; k++) {
             AuxBlock& a = b.aux[k];
             a.w = aux[k].width_hz;
             a.rate = aux[k].rate_hz;
             a.pos = aux[k].pos;
+            a.m = 0;   // (a finished block's, take_block)
+            a.x.clear();
             if (aux[k].x) a.x.assign(aux[k].x, aux[k].x + aux[k].n);
             if (aux[k].mc && aux[k].mc_m >= 2) {
-                a.mc.assign(aux[k].mc, aux[k].mc + aux[k].n * static_cast<size_t>(aux[k].mc_m));
+                if (aux[k].mc_take) a.mc.swap(*aux[k].mc_take);
+                else a.mc.assign(aux[k].mc, aux[k].mc + aux[k].n * static_cast<size_t>(aux[k].mc_m));
                 a.m = aux[k].mc_m;
             }
         }
@@ -2565,11 +2577,34 @@ void DigitalDecoder::push(const std::complex<float>* x, size_t n, float rate_hz,
     enqueue(std::move(b));
 }
 
+DigitalDecoder::Block DigitalDecoder::take_block() {
+    Block b;
+    {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        if (spare_.empty()) return b;
+        b = std::move(spare_.back());
+        spare_.pop_back();
+    }
+    // (aux keeps its entries: push fills or drops them)
+    b.x.clear();
+    b.m = b.am = 0;   // (mc keeps its size: b.m says whether it counts)
+    b.cal = false;
+    b.lost = b.lost_pos = 0;
+    return b;
+}
+
 // The queue holds at most QUEUE_MAX_SECONDS of signal - the VFO's block and
 // its internal streams go and stay together, so the cap bounds both (a 2.4
 // MHz internal stream is 19 MB a second). A decoder that fell behind (CPU
 // starved) loses the oldest blocks
 void DigitalDecoder::enqueue(Block&& b) {
+    while (wait_for_plugins.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (queued_s_ < 0.5 || stop_ || b.sel != selection()) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
     {
         std::lock_guard<std::mutex> lk(q_mu_);
         if (b.sel != selection()) return;   // the decoder was switched meanwhile
@@ -2645,7 +2680,7 @@ void DigitalDecoder::push_array(const std::complex<float>* const* ch, int m, siz
     // only the plugin's bursts (stream time): a block whose first sample is in one
     const double burst = arr_burst_.load(std::memory_order_relaxed), period = arr_period_.load(std::memory_order_relaxed);
     if (burst < period && std::fmod(static_cast<double>(pos) / rate_hz, period) >= burst) return;
-    Block b;
+    Block b = take_block();
     b.sel = sel;
     b.am = m;
     b.ns = n;
@@ -2805,6 +2840,8 @@ void DigitalDecoder::run() {
                 engine_->process(b.x.data(), b.x.size(), b.rate, b.rf, b.pos, b.m ? b.mc.data() : nullptr, b.m, b.bw,
                                  aux, naux, b.cal, b.lost, b.lost_pos);
             }
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (spare_.size() < MAX_SPARE && mode() != Mode::OFF) spare_.push_back(std::move(b));
         }
         pending = engine_->flush_pending();
     }

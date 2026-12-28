@@ -1,4 +1,5 @@
 #include "globals.hpp"
+#include "load_guard.hpp"
 #include "config.hpp"
 #include "net_ports.hpp"
 #include "utils/log_sanitize.hpp"
@@ -165,24 +166,12 @@ std::atomic<bool> squelch_open{false};
 std::atomic<bool> manual_steering_enabled{false};      // When true, use manual angle instead of DoA
 std::atomic<float> manual_steering_angle{0.0f};        // Manual steering angle in degrees (0-360)
 
-// Persistent data buffer (stores complex<float> to avoid wasteful conversions)
-vector<complex<float>> persistent_data_buffer;
-size_t persistent_buffer_size = 0;
-mutex persistent_buffer_mutex;
-atomic<uint32_t> persistent_buffer_generation{1};
-
 // uWS globals
-uWS::Loop* loop = nullptr;
+PublishedPtr<uWS::Loop> loop;
 struct us_timer_t* broadcast_timer = nullptr;
 struct us_timer_t* audio_timer = nullptr;
 struct us_timer_t* doa_timer = nullptr;
-uWS::SSLApp* global_ssl_app = nullptr;
-
-void initialize_persistent_buffer() {
-    lock_guard<mutex> lock(persistent_buffer_mutex);
-    // Allocate 16 MB worth of complex<float> samples (each is 8 bytes)
-    persistent_data_buffer.resize(16 * 1024 * 1024 / sizeof(std::complex<float>));
-}
+PublishedPtr<uWS::SSLApp> global_ssl_app;
 
 // SIGINT/SIGTERM/SIGHUP → clear `running`; worker loops poll it (the data receiver's
 // recv has a 500 ms timeout for exactly this) and main's joins then complete.
@@ -303,6 +292,12 @@ int main(int argc, char* argv[]) {
     // (glibc only - the Windows C runtime's heap has no arenas to tune)
 #ifdef __GLIBC__
     mallopt(M_ARENA_MAX, 32);  // Allow up to 32 malloc arenas
+    // Big blocks (a packet's antenna is 128 KB) get their own pages, given back when freed.
+    // Unset, glibc raises this limit with every big block freed, and a decoder's backlog
+    // (67 MB for a second of 2.4 MHz and five antennas) stays in the threads' arenas for good:
+    // 464 MB held for nothing after hours on a Pi 4, malloc_trim hardly returns any
+    mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    mallopt(M_TRIM_THRESHOLD, 1024 * 1024);
 #endif
 
     // Take over the terminal for the live dashboard BEFORE the heavy init below,
@@ -344,7 +339,6 @@ int main(int argc, char* argv[]) {
 
     // Decimator manager initialized in data_receiver_thread
 
-    initialize_persistent_buffer();
 
     // Load the settings file (created with all defaults on first run), then
     // start the debounced writer. The settings are replayed by the data
@@ -401,6 +395,7 @@ int main(int argc, char* argv[]) {
     // 📏 Each VFO's received level (dBFS + the gain), every mode: the page's
     // hover readout on a VFO and the range estimate (rdf_mapper reads it)
     vlvl::start();
+    loadguard::start();
 
     // Mobile DF on the map: DoA lobes + the transmitter heat map (coherent mode)
     rdfmap::start();
@@ -613,6 +608,7 @@ int main(int argc, char* argv[]) {
     declog::stop();
     bhist::stop();     // its last rows written (frame() ignores what rdfmap still sends)
     rdfmap::stop();
+    loadguard::stop();
     vlvl::stop();
     array_cal::stop();
     sigsvc::stop();

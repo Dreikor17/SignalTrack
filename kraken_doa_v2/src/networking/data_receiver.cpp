@@ -3,6 +3,7 @@
 // ============================================
 
 #include "wb_board.hpp"
+#include "load_guard.hpp"
 #include "app_version.hpp"
 #include "antenna_bias.hpp"
 #include "edu_cal.hpp"
@@ -34,7 +35,10 @@
 #include "utils/system_stats.hpp"
 #include "utils/ring_buffer.hpp"
 #include "utils/raw_data_buffer.hpp"
+#include "utils/sample_pool.hpp"
+#include "utils/pack16.hpp"
 #include "utils/iq_converter.hpp"
+#include "utils/iq_shm.hpp"
 #include "channel_manager.hpp"
 #include "scanner_manager.hpp"
 #include "trunk_follow.hpp"
@@ -50,6 +54,7 @@
 #include <array>
 #include <future>
 #include <cerrno>
+#include <limits>
 
 using namespace std;
 using namespace chrono;
@@ -187,6 +192,9 @@ static void note_calibration_state(uint32_t phase_state, uint32_t noise_source) 
             ",\"noise_source\":" + (noise_source ? "true" : "false") + "}}");
 }
 
+static std::atomic<bool> via_shm{false};
+bool DataReceiver::samples_via_shm() { return via_shm.load(std::memory_order_relaxed); }
+
 void DataReceiver::data_receiver_thread() {
     // OPTIMIZATION: Register thread and get index for lock-free stats access
     size_t thread_idx = global_stats.register_thread("DataReceiver");
@@ -203,6 +211,16 @@ void DataReceiver::data_receiver_thread() {
     // no packet has carried to the decimation yet (the packets it skips here:
     // retuning ones) - the next packet queued carries them (RawDataPacket::upstream_lost)
     uint64_t upstream_pending = 0;
+    // heimdall on this machine: the samples come through shared memory, the
+    // connection carries the headers (utils/iq_shm.hpp). Asked for on every connect;
+    // nullptr = plain TCP packets (an older heimdall, another machine, playback)
+    std::unique_ptr<iqshm::Ring> iq_ring;
+    bool shm_asked = false;
+    bool slot_held = false;   // the packet being read: its slot is heimdall's again after it
+    auto release_slot = [&]() {
+        if (slot_held) iq_ring->release();
+        slot_held = false;
+    };
     // the connection's first packet is still to come: the count of sets heimdall told missing
     // before it is about a hole from before we connected (a heimdall before 2026-12-17 sent it) -
     // nothing we had, nothing to tell
@@ -241,10 +259,18 @@ void DataReceiver::data_receiver_thread() {
     cout << "Using compiler auto-vectorized simple scalar loop (8.5% faster than NEON)" << endl;
     cout << "Server-side discrete scanner detection enabled" << endl;
 
+    // The web server's loop first (the settings replay below needs it): a first
+    // start makes the HTTPS keys, seconds on a Pi - connected already, the
+    // stream backed up unread and heimdall dropped what didn't fit
+    while (running && !loop) this_thread::sleep_for(milliseconds(20));
+
     while (running) {
         // Debug playback (playback.hpp): the packets come from the test
         // transmission instead, heimdall's stream is disconnected meanwhile
         const bool pb = playback::active();
+        iq_ring.reset();   // the last connection's
+        via_shm.store(false, std::memory_order_relaxed);
+        slot_held = shm_asked = false;
         if (pb) {
             if (data_client.is_connected()) data_client.disconnect();
             raw_data_buffer.clear();
@@ -256,6 +282,12 @@ void DataReceiver::data_receiver_thread() {
         } else {
             raw_data_buffer.clear();
             cout << "Connected to Heimdall data port" << endl;
+            // (an older heimdall never reads this)
+            if (iqshm::enabled()) {
+                uint8_t ask[iqshm::CLIENT_MSG_BYTES];
+                iqshm::write_client_msg(ask, iqshm::MSG_REQUEST);
+                shm_asked = data_client.send_data(ask, sizeof ask);
+            }
             // sweep mode: the plan again (a restarted heimdall may hold another)
             if (settings_restored && sweep_mode_enabled.load() && loop)
                 loop->defer([] { ControlHandler::send_sweep_plan(); });
@@ -269,7 +301,7 @@ void DataReceiver::data_receiver_thread() {
             // replay's no-save flag is global). defer() is uWS's only
             // thread-safe call; the web server is normally listening long
             // before heimdall's data port accepts us.
-            while (running && !loop) this_thread::sleep_for(milliseconds(100));
+            // (The loop is up: waited for before connecting.)
             // A previous client instance (crash + supervisor restart) may have
             // left heimdall's discrete scan hopping: only this client drives
             // it, and its scanner starts stopped - make heimdall agree
@@ -329,8 +361,44 @@ void DataReceiver::data_receiver_thread() {
             
             // Parse complete packets from TCP stream
             size_t offset = 0;
+            bool shm_broken = false;
             while (offset + 32 <= bytes_in_buffer) {  // Minimum header now 32 bytes (added retuning_in_progress)
+                release_slot();
                 uint32_t magic = EndianUtils::read_be32(buffer.data(), offset);
+
+                // Shared memory (utils/iq_shm.hpp): heimdall's offer, once, between two packets
+                if (shm_asked && magic == iqshm::MSG_OFFER) {
+                    if (offset + iqshm::OFFER_BYTES > bytes_in_buffer) break;
+                    iqshm::Offer offer;
+                    if (iqshm::read_offer(buffer.data() + offset, offer)) {
+                        string err;
+                        iq_ring = iqshm::Ring::open(offer, err);
+                        shm_asked = false;
+                        via_shm.store(iq_ring != nullptr, std::memory_order_relaxed);
+                        uint8_t answer[iqshm::CLIENT_MSG_BYTES];
+                        iqshm::write_client_msg(answer, iq_ring ? iqshm::MSG_ACCEPT : iqshm::MSG_DECLINE);
+                        data_client.send_data(answer, sizeof answer);
+                        if (iq_ring) cout << "heimdall's samples come through shared memory" << endl;
+                        else cout << "heimdall's shared memory can't be opened (" << err << ") - staying on TCP" << endl;
+                        offset += iqshm::OFFER_BYTES;
+                        continue;
+                    }
+                }
+                // ... and a packet whose samples are in the ring: PACKET_PREFIX, then the normal header
+                size_t hdr = offset;                // the header's place in `buffer`
+                const uint8_t* shm_iq = nullptr;    // the samples, when they are in the ring
+                if (iq_ring && magic == iqshm::MSG_PACKET) {
+                    if (offset + iqshm::PACKET_PREFIX + 32 > bytes_in_buffer) break;
+                    hdr = offset + iqshm::PACKET_PREFIX;
+                    magic = EndianUtils::read_be32(buffer.data(), hdr);
+                    shm_iq = iq_ring->read_slot(iqshm::get_be64(buffer.data() + offset + 8));
+                    const uint64_t iq_bytes = uint64_t{EndianUtils::read_be32(buffer.data(), hdr + 4)} *
+                                              EndianUtils::read_be32(buffer.data(), hdr + 8) * 2;
+                    if (!shm_iq || magic != TCP_MAGIC || iq_bytes > iq_ring->offer().slot_bytes) {
+                        shm_broken = true;   // never from a working heimdall: start again
+                        break;
+                    }
+                }
 
                 if (magic != TCP_MAGIC) {
                     offset++;
@@ -338,10 +406,10 @@ void DataReceiver::data_receiver_thread() {
                     continue;
                 }
 
-                uint32_t channels = EndianUtils::read_be32(buffer.data(), offset + 4);
-                uint32_t samples = EndianUtils::read_be32(buffer.data(), offset + 8);
-                uint32_t phase_comp_state = EndianUtils::read_be32(buffer.data(), offset + 12);
-                uint32_t noise_source = EndianUtils::read_be32(buffer.data(), offset + 16);
+                uint32_t channels = EndianUtils::read_be32(buffer.data(), hdr + 4);
+                uint32_t samples = EndianUtils::read_be32(buffer.data(), hdr + 8);
+                uint32_t phase_comp_state = EndianUtils::read_be32(buffer.data(), hdr + 12);
+                uint32_t noise_source = EndianUtils::read_be32(buffer.data(), hdr + 16);
 
                 // Only decoded here: nothing is acted on before the gate below.
                 // KerberosSDR support flags piggyback on the phase-state
@@ -360,15 +428,16 @@ void DataReceiver::data_receiver_thread() {
                                 : (phase_comp_state & 0x400u) ? 1 : 0;
                 // Bit 12: generic RTL-SDRs, no KrakenSDR (no coherent mode).
                 const bool generic_bit = (phase_comp_state & 0x1000u) != 0;
+                if ((phase_comp_state & 0x8000u) && !pb) loadguard::note_heimdall_behind();   // it, or we, can't keep up
                 // Bits 16-31: whole sets (of this packet's size) heimdall did not
                 // send right before this packet - its conversion fell behind, a
                 // flush, or this connection was too slow. 0 from an older heimdall.
                 const bool new_conn = conn_first;
                 const uint32_t told_sets = conn_first ? 0u : phase_comp_state >> 16;
                 phase_comp_state &= 0xFFu;
-                uint32_t frequency_change_counter = EndianUtils::read_be32(buffer.data(), offset + 20);
-                uint32_t current_group_index = EndianUtils::read_be32(buffer.data(), offset + 24);
-                uint32_t retuning_in_progress = EndianUtils::read_be32(buffer.data(), offset + 28);
+                uint32_t frequency_change_counter = EndianUtils::read_be32(buffer.data(), hdr + 20);
+                uint32_t current_group_index = EndianUtils::read_be32(buffer.data(), hdr + 24);
+                uint32_t retuning_in_progress = EndianUtils::read_be32(buffer.data(), hdr + 28);
 
                 // Sanity-check header fields BEFORE acting on them: a corrupt
                 // or desynced stream must not drive huge allocations
@@ -386,7 +455,8 @@ void DataReceiver::data_receiver_thread() {
                 // Header: magic(4) + channels(4) + samples(4) + phase_state(4) + noise_source(4) +
                 //         freq_change_counter(4) + current_group_index(4) + retuning_in_progress(4) + per-channel(8*N)
                 const size_t header_size = 32 + static_cast<size_t>(channels) * 8;
-                const size_t packet_size = header_size + static_cast<size_t>(channels) * samples * 2;
+                const size_t iq_size = static_cast<size_t>(channels) * samples * 2;
+                const size_t packet_size = hdr - offset + header_size + (shm_iq ? 0 : iq_size);   // on the connection
 
                 // The whole packet first: a header whose packet never completes (the
                 // connection ends in it) changes nothing, and one that comes in over
@@ -396,6 +466,11 @@ void DataReceiver::data_receiver_thread() {
                 }
 
                 // --- the packet is accepted: from here on its header is acted on ---
+                const uint8_t* const iq = shm_iq ? shm_iq : buffer.data() + hdr + header_size;
+                if (shm_iq) {
+                    slot_held = true;
+                    global_stats.add_bytes_processed(thread_idx, iq_size);
+                }
                 server_kerberos_mode.store(kerberos_bit, std::memory_order_relaxed);
                 server_cal_stale.store(cal_stale_bit, std::memory_order_relaxed);
                 server_manual_cal.store(manual_cal_bit, std::memory_order_relaxed);
@@ -542,10 +617,14 @@ void DataReceiver::data_receiver_thread() {
                 // Parse channel metadata (now starts at offset 32 after retuning_in_progress field)
                 std::array<float, MAX_CHANNELS> ch_freq_hz{};
                 for (uint32_t ch = 0; ch < channels && ch < MAX_CHANNELS; ch++) {
-                    size_t ch_info_offset = offset + 32 + ch * 8;
+                    size_t ch_info_offset = hdr + 32 + ch * 8;
 
                     float frequency_hz = EndianUtils::read_le_float(buffer.data(), ch_info_offset);
                     float gain_db = EndianUtils::read_le_float(buffer.data(), ch_info_offset + 4);
+                    // (a header no heimdall sends: these become integers further on)
+                    if (!is_finite_value(frequency_hz) || frequency_hz < 0.0f || frequency_hz > 1e12f)
+                        frequency_hz = static_cast<float>(tuner_frequencies[ch].load(std::memory_order_relaxed));
+                    if (!is_finite_value(gain_db)) gain_db = 0.0f;
 
                     ch_freq_hz[ch] = frequency_hz;
                     raw_packet.freq_hz[ch] = frequency_hz;   // where its spectrum is (FFTWorkItem::freq_hz)
@@ -580,7 +659,7 @@ void DataReceiver::data_receiver_thread() {
                     float rf[MAX_CHANNELS], rg[MAX_CHANNELS];
                     for (uint32_t ch = 0; ch < channels && ch < MAX_CHANNELS; ch++) {
                         rf[ch] = ch_freq_hz[ch];
-                        rg[ch] = EndianUtils::read_le_float(buffer.data(), offset + 32 + ch * 8 + 4);
+                        rg[ch] = EndianUtils::read_le_float(buffer.data(), hdr + 32 + ch * 8 + 4);
                     }
                     rec::PacketInfo pi;
                     pi.phase_state = phase_comp_state;
@@ -591,22 +670,22 @@ void DataReceiver::data_receiver_thread() {
                     pi.gain_db = rg;
                     pi.mode = hmode;
                     pi.conn = conn_no;
-                    rec::on_packet(buffer.data() + offset + header_size, channels, samples, pi);
+                    rec::on_packet(iq, channels, samples, pi);
                 }
 
                 // 🤖 the AI assistant's IQ capture (capture_iq): the wanted
                 // channels' bytes, copied for its worker (ai_capture.hpp)
                 // Educational mode's receiver statistics: a block a second while a page asks
-                edustats::on_packet(buffer.data() + offset + header_size, std::min<uint32_t>(channels, MAX_CHANNELS), samples,
+                edustats::on_packet(iq, std::min<uint32_t>(channels, MAX_CHANNELS), samples,
                                     noise_source != 0, is_retuning);
 
                 if (aicap::active()) {
                     float rf[MAX_CHANNELS], rg[MAX_CHANNELS];
                     for (uint32_t ch = 0; ch < channels && ch < MAX_CHANNELS; ch++) {
                         rf[ch] = ch_freq_hz[ch];
-                        rg[ch] = EndianUtils::read_le_float(buffer.data(), offset + 32 + ch * 8 + 4);
+                        rg[ch] = EndianUtils::read_le_float(buffer.data(), hdr + 32 + ch * 8 + 4);
                     }
-                    aicap::on_packet(buffer.data() + offset + header_size, std::min<uint32_t>(channels, MAX_CHANNELS), samples,
+                    aicap::on_packet(iq, std::min<uint32_t>(channels, MAX_CHANNELS), samples,
                                      noise_source != 0, is_retuning, rf, rg,
                                      // a new connection: a hole of unknown length before it (one, at least)
                                      new_conn ? std::max(1u, told_sets) : hmode != 3 ? told_sets : 0u);
@@ -619,7 +698,7 @@ void DataReceiver::data_receiver_thread() {
                 // sweep mode: every tuner of a held round, each into its own buffer -
                 // in front of the sweep branch below)
                 if (sigsvc::armed())
-                    sigsvc::on_packet(buffer.data() + offset + header_size, channels, samples, ch_freq_hz.data(),
+                    sigsvc::on_packet(iq, channels, samples, ch_freq_hz.data(),
                                       noise_source != 0, is_retuning, stream_gap, packet_seq, frequency_change_counter);
                 stream_gap = false;
 
@@ -656,12 +735,12 @@ void DataReceiver::data_receiver_thread() {
                     // the common gain as heimdall runs it: the pages learn a change
                     // (another page's, the assistant's) from the sweep message
                     // (with a gain table a header's gain is that hop's region's, not the common one)
-                    if (!sweep::regions_active() && sweep::note_gain(EndianUtils::read_le_float(buffer.data(), offset + 32 + 4), true) && loop)
+                    if (!sweep::regions_active() && sweep::note_gain(EndianUtils::read_le_float(buffer.data(), hdr + 32 + 4), true) && loop)
                         loop->defer([] { WebSocketServer::broadcast_json_message(sweep::state_json()); });
                     std::array<float, MAX_CHANNELS> ch_gain{};
                     for (uint32_t ch = 0; ch < channels && ch < MAX_CHANNELS; ch++)
-                        ch_gain[ch] = EndianUtils::read_le_float(buffer.data(), offset + 32 + ch * 8 + 4);
-                    sweep::on_packet(buffer.data() + offset + header_size, channels, samples, ch_freq_hz.data(), ch_gain.data(),
+                        ch_gain[ch] = EndianUtils::read_le_float(buffer.data(), hdr + 32 + ch * 8 + 4);
+                    sweep::on_packet(iq, channels, samples, ch_freq_hz.data(), ch_gain.data(),
                                      frequency_change_counter, current_group_index, is_retuning);
                     upstream_pending = 0;   // nothing is decimated in sweep mode
                     num_channels = channels;
@@ -757,7 +836,7 @@ void DataReceiver::data_receiver_thread() {
                     // Pre-allocate exact sizes for channels marked for conversion
                     for (int ch = 0; ch < MAX_CHANNELS; ch++) {
                         if (channels_to_convert[ch]) {
-                            raw_packet.channel_iq_data[ch].resize(samples);
+                            raw_packet.channel_iq_data[ch] = sample_pool::get(samples);   // (all of it written below)
                         }
                     }
 
@@ -769,7 +848,7 @@ void DataReceiver::data_receiver_thread() {
                     static bool dc_seeded[MAX_CHANNELS] = {};
                     for (int ch = 0; ch < MAX_CHANNELS; ch++) {
                         if (channels_to_convert[ch]) {
-                            const uint8_t* channel_iq_bytes = buffer.data() + offset + header_size + ch * samples * 2;
+                            const uint8_t* channel_iq_bytes = iq + ch * samples * 2;
 
                             IQConverter::convert_uint8_to_complex_float_tracked_dc(
                                 channel_iq_bytes,
@@ -794,6 +873,13 @@ void DataReceiver::data_receiver_thread() {
                 data_ready = true;
 
                 offset += packet_size;
+            }
+
+            release_slot();
+            if (shm_broken) {
+                cerr << "heimdall's shared memory is out of step, reconnecting..." << endl;
+                data_client.disconnect();
+                break;
             }
 
             if (offset > 0) {
@@ -828,6 +914,11 @@ void DataReceiver::decimation_processor_thread() {
 
     while (running) {
         RawDataPacket raw_packet;
+        // its blocks go back to the pool whichever way this pass ends (those moved on are empty here)
+        struct Recycle {
+            RawDataPacket& p;
+            ~Recycle() { for (auto& c : p.channel_iq_data) sample_pool::put(std::move(c)); }
+        } recycle{raw_packet};
 
         // (the packets the buffer dropped before this one: handed back with it, under its lock - a
         // drop after the pop belongs after this packet)
@@ -839,10 +930,11 @@ void DataReceiver::decimation_processor_thread() {
             continue;
         }
 
+        if (!playback::active()) loadguard::note_backlog(raw_data_buffer.size());
         // what heimdall told missing before this packet, and the packets dropped before it here:
         // lost, whether or not this packet is used (a stale one below is lost on top)
         lost_raw += dropped_before + raw_packet.upstream_lost;
-        if (raw_packet.is_stale(milliseconds(1500))) {
+        if (!playback::active() && raw_packet.is_stale(milliseconds(1500))) {   // (a file's packets don't age)
             global_stats.increment_errors(thread_idx);
             lost_raw += raw_packet.samples_per_channel;
             continue;
@@ -996,6 +1088,7 @@ void DataReceiver::decimation_processor_thread() {
                     if (ch >= 0 && ch < static_cast<int>(raw_packet.channel_iq_data.size())) {
                         b.ptrs[b.num_channels] = raw_packet.channel_iq_data[ch].data();
                         b.lens[b.num_channels] = raw_packet.channel_iq_data[ch].size();
+                        b.own[b.num_channels] = &raw_packet.channel_iq_data[ch];
                     }
                     b.num_channels++;
                 };
@@ -1203,7 +1296,12 @@ void DataReceiver::decimation_processor_thread() {
                             {
                                 bool fft_bf_hold = !sq_digital && bf_active && sq_on &&
                                                    !inst->squelch_open.load(std::memory_order_relaxed);
-                                inst->music_processor->setPublishHold((fft_bf_hold || dig_doa) && !edu_sim);
+                                // the beam goes where a signal is even so - with the Digital
+                                // squelch while nothing is decoded (a decoder can't confirm a
+                                // station the beam leaves out), else to the confirmed bearing
+                                const bool steer = fft_bf_hold || (dig_doa && bf_active &&
+                                                                   !inst->squelch_open.load(std::memory_order_relaxed));
+                                inst->music_processor->setPublishHold((fft_bf_hold || dig_doa) && !edu_sim, steer);
                             }
 
                             inst->music_processor->setNoiseInput(noise_held);
@@ -1269,25 +1367,14 @@ void DataReceiver::decimation_processor_thread() {
                     if (!inst || !inst->beamformer || !inst->music_processor) continue;
                     if (result.decimated_data.channels.empty()) continue;
 
-                    auto [doa_angle, confidence] = inst->music_processor->getPeakAngleWithConfidence();
-
-                    // Use DoA angle if valid; keep the current steering angle as a
-                    // fallback (even weak steering beats none). Confidence threshold
-                    // is very low (0.1%) - if MUSIC finds ANY direction, use it.
-                    float steering_angle = inst->beamformer->getSteeringAngle();
-                    if (manual_steer) {
-                        steering_angle = manual_angle;
-                    } else if (doa_angle >= 0 && confidence > 0.001f) {
-                        // doa_angle is reported in world frame (array offset already
-                        // applied); the beamformer steers in array frame, so undo it.
-                        // the offset the bearing was computed with: a frozen
-                        // DoA keeps the old one while the setting may change
-                        float arr = static_cast<float>(doa_angle) - inst->music_processor->getSpectrumArrayOffset();
-                        arr = wrap_degrees(arr);
-                        steering_angle = arr;
-                    }
-
-                    inst->beamformer->setSteeringAngle(steering_angle);
+                    // The beamformer steers in the array's own frame; the angle set
+                    // by hand and the one shown are bearings as the DoA shows them
+                    // (the array offset in). Nothing measured yet: stays where it is
+                    const float added = -inst->music_processor->getArrayOffset();
+                    inst->beamformer->setArrayOffset(added);
+                    float az = 0.0f, el = 0.0f;
+                    if (manual_steer) inst->beamformer->setSteeringAngle(manual_angle - added);
+                    else if (inst->music_processor->getSteering(&az, &el)) inst->beamformer->setSteeringAngle(az, el);
 
                     // Sync beamformer array config with this decimator's MUSIC
                     inst->beamformer->setArrayTopology(inst->music_processor->getArrayTopology());
@@ -1310,13 +1397,39 @@ void DataReceiver::decimation_processor_thread() {
                                              + inst->frequency_offset_hz;
                         float sample_rate_hz = result.decimated_data.output_rate_hz;
 
+                        // what the tuners' own noise is in the beam, dB per Hz
+                        float w2[DOA_NUM_ELEMENTS], noise_hz_db = std::numeric_limits<float>::quiet_NaN();
+                        inst->beamformer->getNoiseWeights(w2);
+                        const int fft_n = current_fft_size.load(std::memory_order_relaxed);
+                        // (only the tuners shown have a spectrum, so a noise figure: the others count
+                        // as the mean of those - diversity may be on any of them)
+                        double sum = 0, w_unknown = 0, known = 0;
+                        int n_known = 0;
+                        for (int k = 0; k < DOA_NUM_ELEMENTS; k++) {
+                            float db;
+                            if (!nfloor::bin_noise_db(k, fft_n, &db)) {
+                                w_unknown += w2[k];
+                                continue;
+                            }
+                            const double noise = std::pow(10.0, db / 10.0);
+                            sum += w2[k] * noise;
+                            known += noise;
+                            n_known++;
+                        }
+                        if (n_known) sum += w_unknown * known / n_known;
+                        // (the decimator's gain is SAMPLE_RATE / bandwidth: SharedDecimator::planStages)
+                        const double gain = SAMPLE_RATE / std::max(1.0, static_cast<double>(result.decimated_data.bandwidth_hz));
+                        if (sum > 0)
+                            noise_hz_db = static_cast<float>(10.0 * std::log10(sum * fft_n / SAMPLE_RATE * gain * gain));
+
                         FFTProcessor::process_beamformed_fft(
                             inst->beamformed_fft,
                             result.beamformed_samples.data(),
                             result.beamformed_samples.size(),
                             center_freq_hz,
                             sample_rate_hz,
-                            static_cast<float>(result.decimated_data.bandwidth_hz)
+                            static_cast<float>(result.decimated_data.bandwidth_hz),
+                            noise_hz_db
                         );
                     }
                 }
@@ -1375,7 +1488,7 @@ void DataReceiver::decimation_processor_thread() {
                     // mode (each VFO has its own tuner), nor with DoA and
                     // beamforming off (one channel decimated); those decode
                     // the one channel as before
-                    const std::complex<int16_t>* mc = nullptr;
+                    std::vector<std::complex<int16_t>>* mc = nullptr;   // (push takes its memory)
                     int mc_m = 0;
                     const auto& chs = result.decimated_data.channels;
                     const size_t n = src ? src->size() : 0;
@@ -1387,14 +1500,10 @@ void DataReceiver::decimation_processor_thread() {
                         if (ok) {
                             thread_local vector<complex<int16_t>> mcbuf;
                             mcbuf.resize(n * static_cast<size_t>(m));
-                            const float sc = dig::DigitalDecoder::MC_SCALE;
-                            auto s16 = [](float v) { return static_cast<int16_t>(std::clamp(v, -32767.0f, 32767.0f)); };
-                            for (int k = 0; k < m; k++) {
-                                const complex<float>* q = chs[static_cast<size_t>(k)].samples.data();
-                                for (size_t i = 0; i < n; i++)
-                                    mcbuf[i * static_cast<size_t>(m) + static_cast<size_t>(k)] = {s16(q[i].real() * sc), s16(q[i].imag() * sc)};
-                            }
-                            mc = mcbuf.data();
+                            const complex<float>* q[8];
+                            for (int k = 0; k < m; k++) q[k] = chs[static_cast<size_t>(k)].samples.data();
+                            pack16::pack<false>(q, m, n, dig::DigitalDecoder::MC_SCALE, mcbuf.data());
+                            mc = &mcbuf;
                             mc_m = m;
                         }
                     }
@@ -1433,14 +1542,11 @@ void DataReceiver::decimation_processor_thread() {
                                 for (int k = 0; k < m; k++) ok = ok && o.channels[static_cast<size_t>(k)].samples.size() >= a.n;
                                 if (ok) {
                                     st.mcbuf.resize(a.n * static_cast<size_t>(m));
-                                    const float sc = dig::DigitalDecoder::MC_SCALE;
-                                    auto s16 = [](float v) { return static_cast<int16_t>(std::clamp(v, -32767.0f, 32767.0f)); };
-                                    for (int k = 0; k < m; k++) {
-                                        const complex<float>* q = o.channels[static_cast<size_t>(k)].samples.data();
-                                        for (size_t i = 0; i < a.n; i++)
-                                            st.mcbuf[i * static_cast<size_t>(m) + static_cast<size_t>(k)] = {s16(q[i].real() * sc), s16(q[i].imag() * sc)};
-                                    }
+                                    const complex<float>* q[8];
+                                    for (int k = 0; k < m; k++) q[k] = o.channels[static_cast<size_t>(k)].samples.data();
+                                    pack16::pack<false>(q, m, a.n, dig::DigitalDecoder::MC_SCALE, st.mcbuf.data());
                                     a.mc = st.mcbuf.data();
+                                    a.mc_take = &st.mcbuf;
                                     a.mc_m = m;
                                 }
                             }
@@ -1589,7 +1695,15 @@ void DataReceiver::decimation_processor_thread() {
                             int channel_idx = (wideband_enabled || fm_only) ? 0 : current_active;
                             if (channel_idx < static_cast<int>(result.decimated_data.channels.size()) &&
                                 !result.decimated_data.channels[channel_idx].samples.empty()) {
-                                fm_item.decimated_samples = result.decimated_data.channels[channel_idx].samples;
+                                // (its last reader: moved, not copied - unless it is the
+                                // packet's own block, which the spectrum reads next)
+                                auto& c = result.decimated_data.channels[channel_idx];
+                                if (c.lender) {
+                                    fm_item.decimated_samples = sample_pool::get(c.samples.size());
+                                    std::copy(c.samples.begin(), c.samples.end(), fm_item.decimated_samples.begin());
+                                } else {
+                                    fm_item.decimated_samples = std::move(c.samples);
+                                }
                             }
                         }
 
@@ -1602,6 +1716,15 @@ void DataReceiver::decimation_processor_thread() {
                     }
                 }
             }
+            // (a full-rate VFO's blocks; smaller ones the pool leaves to the allocator)
+            // - the packet's own ones back to it
+            for (auto& result : results) {
+                for (auto& c : result.decimated_data.channels) {
+                    if (c.lender) c.samples.swap(*std::exchange(c.lender, nullptr));
+                    else sample_pool::put(std::move(c.samples));
+                }
+                sample_pool::put(std::move(result.beamformed_samples));   // (empty when the audio took it)
+            }
 
         } else {
             // nothing decimated: no stream position moves and nobody reads one - a loss now is
@@ -1613,6 +1736,15 @@ void DataReceiver::decimation_processor_thread() {
         // Wideband / independent mode: FFT for all channels (stitched, or one
         // spectrum per tuner). Coherent: only the active channel
         bool is_wideband = multi_tuner_mode();
+        // The FFT gets the packet's own block - only the bearing spectrum
+        // still reads it below: a copy then
+        const bool bin_doa_on = bin_doa::enabled();
+        auto fft_block = [bin_doa_on](vector<complex<float>>& x) {
+            if (!bin_doa_on) return std::move(x);
+            vector<complex<float>> c = sample_pool::get(x.size());
+            std::copy(x.begin(), x.end(), c.begin());
+            return c;
+        };
 
         if (is_wideband) {
             // Wideband mode: Process FFT for all channels
@@ -1622,39 +1754,13 @@ void DataReceiver::decimation_processor_thread() {
             for (int ch = 0; ch < channels_to_process; ch++) {
                 if (ch >= static_cast<int>(raw_packet.channel_iq_data.size())) continue;
 
-                const auto& float_data = raw_packet.channel_iq_data[ch];
-                if (float_data.empty()) continue;
-
-                size_t num_samples = float_data.size();
-
-                {
-                    lock_guard<mutex> pb_lock(persistent_buffer_mutex);
-
-                    if (persistent_buffer_size + num_samples > persistent_data_buffer.size() * 0.8) {
-                        persistent_buffer_size = 0;
-                        // New generation: queued items referencing the region
-                        // about to be overwritten will be discarded by workers
-                        persistent_buffer_generation.fetch_add(1, std::memory_order_release);
-                    }
-
-                    if (persistent_buffer_size + num_samples <= persistent_data_buffer.size()) {
-                        // OPTIMIZATION: Direct copy - no conversion! (was float→uint8→float, huge waste)
-                        std::complex<float>* dest = persistent_data_buffer.data() + persistent_buffer_size;
-                        std::memcpy(dest, float_data.data(), num_samples * sizeof(std::complex<float>));
-
-                        FFTWorkItem work_item(ch, dest, num_samples,
-                                              persistent_buffer_generation.load(std::memory_order_relaxed));
-                        work_item.freq_hz = raw_packet.freq_hz[ch];   // the spectrum's place (see process_channel_fft)
-                        work_item.seq = raw_packet.seq;
-
-                        if (fft_work_queue.size_approx() < 100) {
-                            fft_work_queue.enqueue(work_item);
-                            channels_enqueued++;
-                        }
-
-                        persistent_buffer_size += num_samples;
-                    }
-                }
+                auto& float_data = raw_packet.channel_iq_data[ch];
+                if (float_data.empty() || fft_work_queue.size_approx() >= 100) continue;
+                FFTWorkItem work_item(ch, fft_block(float_data));
+                work_item.freq_hz = raw_packet.freq_hz[ch];   // the spectrum's place (see process_channel_fft)
+                work_item.seq = raw_packet.seq;
+                fft_work_queue.enqueue(std::move(work_item));
+                channels_enqueued++;
             }
 
             // After enqueueing work for ALL channels, notify ALL FFT threads at once
@@ -1664,7 +1770,7 @@ void DataReceiver::decimation_processor_thread() {
             }
         } else if (fft_needs_active_channel) {
             // Normal mode: Process FFT only for active channel
-            const auto& float_data = raw_packet.channel_iq_data[current_active];
+            auto& float_data = raw_packet.channel_iq_data[current_active];
 
             // Check if data is still available (might have been moved)
             if (!float_data.empty()) {
@@ -1682,35 +1788,13 @@ void DataReceiver::decimation_processor_thread() {
                     }
                 }
 
-                {
-                    lock_guard<mutex> pb_lock(persistent_buffer_mutex);
-
-                    if (persistent_buffer_size + num_samples > persistent_data_buffer.size() * 0.8) {
-                        persistent_buffer_size = 0;
-                        // New generation: queued items referencing the region
-                        // about to be overwritten will be discarded by workers
-                        persistent_buffer_generation.fetch_add(1, std::memory_order_release);
-                    }
-
-                    if (persistent_buffer_size + num_samples <= persistent_data_buffer.size()) {
-                        // OPTIMIZATION: Direct copy - no conversion! (was float→uint8→float, huge waste)
-                        std::complex<float>* dest = persistent_data_buffer.data() + persistent_buffer_size;
-                        std::memcpy(dest, float_data.data(), num_samples * sizeof(std::complex<float>));
-
-                        FFTWorkItem work_item(current_active, dest, num_samples,
-                                              persistent_buffer_generation.load(std::memory_order_relaxed));
-                        work_item.freq_hz = raw_packet.freq_hz[current_active];   // (where its spectrum is: the search counts frames by it)
-                        work_item.seq = raw_packet.seq;
-
-                        // OPTIMIZATION: ConcurrentQueue is already lock-free, no mutex needed
-                        // Removing mutex reduces contention and improves performance by 10-20%
-                        if (fft_work_queue.size_approx() < 50) {
-                            fft_work_queue.enqueue(work_item);
-                            fft_work_available.notify_one();  // notify_one() is already thread-safe
-                        }
-
-                        persistent_buffer_size += num_samples;
-                    }
+                // OPTIMIZATION: ConcurrentQueue is already lock-free, no mutex needed
+                if (fft_work_queue.size_approx() < 50) {
+                    FFTWorkItem work_item(current_active, fft_block(float_data));
+                    work_item.freq_hz = raw_packet.freq_hz[current_active];   // (where its spectrum is: the search counts frames by it)
+                    work_item.seq = raw_packet.seq;
+                    fft_work_queue.enqueue(std::move(work_item));
+                    fft_work_available.notify_one();  // notify_one() is already thread-safe
                 }
             }
         }
@@ -1718,7 +1802,7 @@ void DataReceiver::decimation_processor_thread() {
         // 🎨 Bearing spectrum (bin_doa.hpp): the packet's antennas, which
         // nothing here reads any more, moved to its worker - with the reason
         // when this packet must not be used (parked like the DoA)
-        if (bin_doa::enabled()) {
+        if (bin_doa_on) {
             const char* park = nullptr;
             const int ne = packet_elements;
             if (wideband_enabled) park = "only in coherent mode";
@@ -1729,6 +1813,7 @@ void DataReceiver::decimation_processor_thread() {
                 park = "calibrating (noise source on)";   // (not with Debug on)
             else if (doa_retune_hold_active()) park = "settling after a retune";
             else if (server_cal_stale.load(std::memory_order_relaxed)) park = "calibration stale";
+            else if (loadguard::level() >= 3) park = "the computer can't keep up";
             const uint64_t chz = coherent_tuner_hz();
             bin_doa::on_packet(std::move(raw_packet.channel_iq_data), ne, raw_packet.seq,
                                chz ? static_cast<double>(chz) : static_cast<double>(raw_packet.freq_hz[0]), park);
@@ -1767,8 +1852,9 @@ void DataReceiver::fft_processor_thread() {
         auto age = steady_clock::now() - work_item.timestamp;
         if (age > milliseconds(500)) continue;
 
-        FFTProcessor::process_channel_fft(work_item.data, work_item.num_samples, work_item.channel,
-                                          work_item.buffer_generation, work_item.freq_hz, work_item.seq);
+        FFTProcessor::process_channel_fft(work_item.data.data(), work_item.data.size(), work_item.channel,
+                                          work_item.freq_hz, work_item.seq);
+        sample_pool::put(std::move(work_item.data));
         nfloor::maybe_save();   // noise_floors.json now and then
         global_stats.increment_operations(thread_idx);
         global_stats.print_stats_if_time(thread_idx);
@@ -1854,7 +1940,9 @@ void DataReceiver::fm_processor_thread() {
         demod.setInputSampleRate(work_item.output_rate_hz);
         demod.setDemodulatorMode(vfo_mode);
 
-        demod.process_decimated_samples(std::move(work_item.decimated_samples), audio_samples);
+        if (vfo_mode == DemodulatorMode::DIGITAL) demod.clock_samples(work_item.decimated_samples, audio_samples);
+        else demod.process_decimated_samples(std::move(work_item.decimated_samples), audio_samples);
+        sample_pool::put(std::move(work_item.decimated_samples));   // (a full-rate VFO's block)
         if (audio_samples.empty()) {
             global_stats.print_stats_if_time(thread_idx);
             continue;
@@ -1862,7 +1950,7 @@ void DataReceiver::fm_processor_thread() {
         ch->fed_ms.store(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
                          std::memory_order_relaxed);
 
-        // Digital demod: the FM output only sets how many samples this block
+        // Digital demod: clock_samples() only says how many samples this block
         // is worth; the audio itself is the VFO's decoded digital voice
         // (silence when there is none). Squelch doesn't apply - the decoder
         // only produces audio for valid voice frames.

@@ -1058,6 +1058,8 @@ body.help-mode .help-banner{display:flex}
 .top-bar .tele-chip .tele-lbl {font-family:Arial,sans-serif;font-size:10px;font-weight:bold;letter-spacing:.6px;text-transform:uppercase;
   color:var(--t0);background:var(--l2);padding:4px 7px;margin:-3px 0;border-radius:5px 0 0 5px}
 .top-bar #hw-stats {min-width:33ch;text-align:left}
+.top-bar .hw-net {display:inline-block;min-width:8ch;text-align:right}
+@media (max-width:1240px) {.top-bar #hw-chip {font-size:10px;letter-spacing:-.4px;gap:5px;padding-right:6px}}   /* (one line with the badges) */
 .top-bar #wb-chip-val {min-width:18ch;text-align:left}
 .top-bar .status-badges {display:flex;gap:6px}
 .top-bar .status-badge {font-size:14px;padding:5px 12px;border-radius:4px;background:var(--l3);color:#fff;font-weight:500;text-align:center;white-space:nowrap}
@@ -4055,7 +4057,7 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
             <span class="cv" id="bf-snr" style="color:#7ccd93">+0.0 dB</span>
           </div>
           <div class="ctrl-row" style="margin-top:8px;border-top:1px solid #333b46;padding-top:8px">
-            <label>Manual steer<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Steers the beam to a fixed angle instead of the DoA bearing (for diagnostics).</span></span></label>
+            <label>Manual steer<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Steers the beam to a fixed bearing, as the DoA plots show them, instead of the measured one.</span></span></label>
             <button id="manual-steer-btn" class="btn off" data-sw onclick="toggleManualSteering()">OFF</button>
           </div>
           <div id="manual-steer-controls" style="display:none">
@@ -4734,6 +4736,11 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
           <button type="button" class="btn sm" onclick="sbBoxCollapseAll(false)" title="Open every box">Open all</button>
           <button type="button" class="btn sm" onclick="sbBoxReset()" title="Put the boxes back in their original order (dragging a box by its header moves it; the order and the collapsed boxes are remembered in this browser)"><svg class="ic" aria-hidden="true"><use href="#i-reset"/></svg><span>Order</span></button>
         </div>
+        <!-- Load saving (LOAD_SAVE; load_guard.hpp): system_status.load ticks it; hidden with an older kraken_doa -->
+        <div class="ctrl-row" id="load-save-row" style="display:none">
+          <label for="load-save">Load saving<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">When the computer can't keep up, the spectrum, Signal ID, heat maps and live text slow down so no samples are lost. DoA, audio, decoders and recordings are not affected.</span></span></label>
+          <input type="checkbox" class="sw" id="load-save" onchange="send('LOAD_SAVE:' + (this.checked ? 1 : 0))">
+        </div>
         <!-- Debug (DOA_DEBUG, doaDebugSet): the receiver's switch for every page, never saved - the last control -->
         <div class="ctrl-row">
           <label for="doa-debug">Debug<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">Keeps DoA running during a calibration, to see its bearing; nothing records or sends it. For testing: leave it off.</span></span></label>
@@ -4903,7 +4910,7 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
       </div>
       <!-- Hardware Stats -->
       <span class="tele-group">
-        <span class="hw-stats tele-chip" id="hw-chip" style="display:none;cursor:pointer" onclick="wbSheetOpen('host')" title="The computer running this software: CPU temperature, CPU load, memory, free storage (click for the history charts, the log settings and the CSV download)">
+        <span class="hw-stats tele-chip" id="hw-chip" style="display:none;cursor:pointer" onclick="wbSheetOpen('host')" title="The computer running this software: CPU temperature, CPU load, memory, free storage, network data to this browser (click for the history charts, the log settings and the CSV download)">
           <span class="tele-lbl" id="hw-lbl">Host</span><span id="hw-stats"></span></span>
         <!-- Wideband board telemetry (heimdall --wideband only) -->
         <span class="hw-stats tele-chip" id="wb-chip" style="display:none;cursor:pointer" title="Wideband board: supply voltage, supply current, board temperature (click for the history charts, the log settings and the CSV download)" onclick="wbSheetOpen('wb')">
@@ -5528,6 +5535,7 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
       <button type="button" role="tab" data-t="declog" onclick="setDlgTab('declog')"><svg class="ic" aria-hidden="true"><use href="#i-log"/></svg><span>Decoder Logging</span><span class="n" id="set-tab-declog-n"></span></button>
       <button type="button" role="tab" data-t="v2t" onclick="setDlgTab('v2t')"><svg class="ic" aria-hidden="true"><use href="#i-speech"/></svg><span>Voice to Text</span><span class="n" id="set-tab-v2t-n"></span></button>
       <button type="button" role="tab" data-t="ai" onclick="setDlgTab('ai')"><svg class="ic" aria-hidden="true"><use href="#i-bot"/></svg><span>Assistant</span></button>
+      <button type="button" role="tab" data-t="net" onclick="setDlgTab('net')"><svg class="ic" aria-hidden="true"><use href="#i-signal"/></svg><span>Connection</span></button>
       <button type="button" role="tab" data-t="cert" onclick="setDlgTab('cert')"><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg><span>Certificate</span><span class="n" id="set-tab-cert-n"></span></button>
       <button type="button" role="tab" data-t="sys" onclick="setDlgTab('sys')"><svg class="ic" aria-hidden="true"><use href="#i-power"/></svg><span>System</span></button>
       <button type="button" role="tab" data-t="upd" onclick="setDlgTab('upd')"><svg class="ic" aria-hidden="true"><use href="#i-download"/></svg><span>Update</span><span class="n" id="set-tab-upd-n"></span></button>
@@ -5708,6 +5716,16 @@ body.drive.drive-day .drive-hud,body.drive.drive-day .ui-dlg-bg {
     </div>
     <!-- Certificate: the web UI's HTTPS certificate - its authority to install on every
          device, the scope, a new authority (certBodyHtml, the HTTPS CERTIFICATE section) -->
+    <!-- Connection: how this browser gets the live data (rtcChoose / rtcRender, the WEBRTC section) -->
+    <div class="set-pane" data-t="net" role="tabpanel">
+      <div class="lbl">Live data<span class="help" tabindex="0" role="button" aria-label="Help">?<span class="tip">How the spectrum, audio, bearings and decoder pictures reach this browser. WebRTC drops late data instead of waiting for it: less delay on a weak link. Saved in this browser only.</span></span></div>
+      <select id="set-rtc" onchange="rtcChoose(this.value)">
+        <option value="tcp">TCP (WebSocket)</option>
+        <option value="webrtc">WebRTC (UDP)</option>
+      </select>
+      <div class="info" id="set-rtc-msg" role="status"></div>
+      <div class="info" id="set-rtc-total" title="Since this page was opened: lost on the way, or too late to be of use"></div>
+    </div>
     <div class="set-pane" data-t="cert" role="tabpanel">
       <div class="sec">HTTPS certificate</div>
       <div id="cert-body"></div>
@@ -9429,7 +9447,7 @@ class AudioEngine {
     // receiver catching up after its CPU was busy) stayed queued for good,
     // up to 10 s, and the audio lagged the spectrum until a reload. Now the
     // least it held over each 3 s window (LAT_WIN) is time it never needed:
-    // above floor + LAT_SLACK it is dropped down to the floor, crossfaded
+    // above floor + 100 ms it is dropped down to the floor, crossfaded
     // over one 128-sample quantum; more than 2 s ahead is dropped at once.
     // The floor adapts to the feed: an underrun caused by a STALL in the
     // packets' arrival (a gap > 120 ms - not a sound card a little faster
@@ -9439,8 +9457,8 @@ class AudioEngine {
     // not an Array: splice(0,128) moved the whole queue every quantum.
     const code=`
       const S=x=>Math.round(sampleRate*x);
-      const BASE=S(0.15),FLOOR_MAX=S(1),FLOOR_UP=S(0.05),FLOOR_DOWN=S(0.025);
-      const START_EXTRA=S(0.05),LAT_SLACK=S(0.1),FAR=S(2),LAT_WIN=3;
+      const BASE0=S(0.15),FLOOR_MAX=S(1),FLOOR_UP=S(0.05),FLOOR_DOWN=S(0.025);
+      const START_EXTRA=S(0.05),FAR=S(2),LAT_WIN=3;
       const STALL=0.12,STOPPED=5,AGAIN=60;
       class AudioProcessor extends AudioWorkletProcessor {
         constructor(){
@@ -9449,7 +9467,7 @@ class AudioEngine {
           this.buf=new Float32Array(this.cap);
           this.rp=0;this.wp=0;this.n=0;
           this.xa=null;
-          this.floor=BASE;
+          this.base=this.floor=BASE0;           // 'base': 80 ms over WebRTC (rtcAudio)
           this.buffering=true;
           this.fadeIn=false;
           this.dryAt=-1;                        // currentTime it ran dry
@@ -9500,6 +9518,11 @@ class AudioEngine {
             }
             if(!this.buffering && this.n>this.floor+FAR)this.trimNow=true;
           }
+          else if(type==='base'){
+            // the transport changed: what it needs in hand at least, from now
+            this.base=this.floor=S(data.s);this.calmSince=currentTime;this.winReset();
+            if(!this.buffering && this.n>this.floor+START_EXTRA)this.trimNow=true;
+          }
           else if(type==='reset'){
             this.rp=this.wp;this.n=0;
             this.buffering=true;this.dryAt=-1;this.gapMax=0;this.trimNow=false;
@@ -9526,10 +9549,10 @@ class AudioEngine {
           if(this.trimNow){
             cut=this.n-this.floor;this.trimNow=false;this.winReset();
           } else if(++this.winN*q>=LAT_WIN*sampleRate){
-            if(this.winMin>this.floor+LAT_SLACK)cut=this.winMin-this.floor;
+            if(this.winMin>this.floor+this.base*2/3)cut=this.winMin-this.floor;
             this.winReset();
-            if(this.floor>BASE && currentTime-this.calmSince>60){
-              this.floor=Math.max(BASE,this.floor-FLOOR_DOWN);this.calmSince=currentTime;
+            if(this.floor>this.base && currentTime-this.calmSince>60){
+              this.floor=Math.max(this.base,this.floor-FLOOR_DOWN);this.calmSince=currentTime;
             }
           }
           if(cut>=q){
@@ -9555,8 +9578,11 @@ class AudioEngine {
     await this.ctx.audioWorklet.addModule(url);
     this.node=new AudioWorkletNode(this.ctx,'audio-processor');
     this.node.connect(this.gain);
+    if(this.base)this.setBase(this.base);
     URL.revokeObjectURL(url);
   }
+  // the least the buffer holds, seconds (rtcAudio); before the worklet is up it is remembered
+  setBase(s){this.base=s;if(this.node)this.node.port.postMessage({type:'base',data:{s}});}
   async addAudioData(samples) {
     if(!this.init)return;
 
@@ -9623,6 +9649,16 @@ async function initOpusDecoder() {
 }
 
 // Helper function to reset audio worklet
+// n packets that never came: the decoder's own concealment (an empty packet), so the sound doesn't jump
+function audioConceal(n) {
+  if (!opusDecoderReady || !audioEngine) return;
+  const len = 1920;   // 40 ms at 48 kHz (AUDIO_SAMPLES_PER_PACKET)
+  for (let i = 0; i < n; i++) {
+    let s = null;
+    try { const d = opusDecoder.decodeFrame(new Uint8Array(0)); s = d && d.channelData && d.channelData[0]; } catch (e) {}
+    audioEngine.addAudioData(s && s.length >= len ? s.slice(0, len) : new Float32Array(len));
+  }
+}
 function resetAudioWorklet() {
   if(audioEngine && audioEngine.init) {
     audioEngine.reset();
@@ -9654,6 +9690,7 @@ function setDoaConvention(v){
   }
   sendUI('DOA_CONV',doaConvention);  // no-op send while applying a remote sync
   binDoaLegend();   // the bearing colours' legend: its labels follow the convention
+  bfAngles();       // the beam's angle, and the one set by hand
   for(const id in doaPlots) eduDrawPanel(id);   // Educational mode: its angles too
 }
 
@@ -10416,7 +10453,7 @@ function drawBox() {
       if (points.length > 0) {
         ctx.fillStyle = color;
         ctx.font = 'bold 11px monospace';
-        ctx.fillText('D' + id + ' BEAM ' + bf.steeringAngle.toFixed(0) + '° (+' + bf.snrBoost.toFixed(1) + 'dB)',
+        ctx.fillText('D' + id + ' BEAM ' + (Math.round(binDoaShown(bf.steeringAngle)) % 360) + '° (' + bfBoost(bf.snrBoost) + ')',
                      5, 28 + labelRow * 15);
         labelRow++;
       }
@@ -11384,7 +11421,9 @@ function getFreqFromDigits() {
 
 // Update digit display from frequency value (preserves hover spans)
 // Set force=true for user-initiated changes that should always update
+let freqKnown = false;   // false: the digits are still the page's own 100.000, not the receiver's
 function updateFreqDisplay(freq, force = false) {
+  freqKnown = true;
   // Skip update if user is actively changing (prevents flicker from server echo)
   if (freqUserChanging && !force) return;
 
@@ -11405,8 +11444,8 @@ function updateFreqDisplay(freq, force = false) {
     const digitVal = Math.floor(freqKhz / divisor) % 10;
     // Find and update only the text node, preserve hover spans
     const textNode = Array.from(digit.childNodes).find(n => n.nodeType === Node.TEXT_NODE);
-    if (textNode) {
-      textNode.textContent = digitVal;
+    if (textNode) {   // (comes with every spectrum frame: written only when it changed)
+      if (textNode.data !== String(digitVal)) textNode.data = digitVal;
     } else {
       // Append text node if missing
       digit.appendChild(document.createTextNode(digitVal));
@@ -11420,6 +11459,7 @@ function updateFreqDisplay(freq, force = false) {
 
 // Change frequency by adjusting a specific digit position
 function changeFreqDigit(pos, delta) {
+  if (!freqKnown) return;   // (a step from there would tune the receiver to ~100 MHz)
   const change = delta * Math.pow(10, pos) / 1000;  // Convert kHz position to MHz change
   let newFreq = getFreqFromDigits() + change;
 
@@ -11657,6 +11697,15 @@ function twb() { setOpMode(opMode === 'wideband' ? 'coherent' : 'wideband'); }
 
 // Beamforming control
 let beamformingEnabled = false;
+let bfSteerAz = null, manualSteerAz = 0;   // MUSIC azimuths; shown and typed as the DoA plots show them (binDoaShown, its own inverse)
+function bfBoost(db) { return (db < 0 ? '' : '+') + db.toFixed(1) + ' dB'; }
+function bfAngles() {
+  $id('bf-steering').textContent = bfSteerAz === null ? '--°' : (Math.round(binDoaShown(bfSteerAz)) % 360) + '°';
+  const a = Math.round(binDoaShown(manualSteerAz) * 10) / 10 % 360;
+  $id('manual-steer-slider').value = a;
+  $id('manual-steer-input').value = a.toFixed(0);
+  $id('manual-steer-val').textContent = a.toFixed(0) + '°';
+}
 
 function toggleBeamforming() {
   beamformingEnabled = !beamformingEnabled;
@@ -11702,7 +11751,8 @@ function updateBeamformingStatus(data) {
 
   if (beamformingEnabled) {
     if (data.steering_angle !== undefined) {
-      $id('bf-steering').textContent = data.steering_angle.toFixed(0) + '°';
+      bfSteerAz = data.steering_angle;
+      $id('bf-steering').textContent = (Math.round(binDoaShown(bfSteerAz)) % 360) + '°';
     }
     if (data.confidence !== undefined) {
       const conf = (data.confidence * 100).toFixed(0);
@@ -11710,7 +11760,7 @@ function updateBeamformingStatus(data) {
       $id('bf-conf-bar').style.width = conf + '%';
     }
     if (data.snr_boost_db !== undefined) {
-      $id('bf-snr').textContent = '+' + data.snr_boost_db.toFixed(1) + ' dB';
+      $id('bf-snr').textContent = bfBoost(data.snr_boost_db);
     }
     if (data.mode !== undefined) {
       const modeSelect = $id('bf-mode');
@@ -11826,13 +11876,9 @@ function setManualSteeringAngle(angle) {
   while (angle < 0) angle += 360;
   while (angle >= 360) angle -= 360;
 
-  // Update UI
-  $id('manual-steer-slider').value = angle;
-  $id('manual-steer-input').value = angle.toFixed(0);
-  $id('manual-steer-val').textContent = angle.toFixed(0) + '°';
-
-  // Send to server
-  send('STEERING_ANGLE:' + angle.toFixed(1));
+  manualSteerAz = binDoaShown(angle);
+  bfAngles();
+  send('STEERING_ANGLE:' + manualSteerAz.toFixed(1));
 }
 
 function updateManualSteeringStatus(data) {
@@ -11848,10 +11894,8 @@ function updateManualSteeringStatus(data) {
   }
 
   if (data.angle !== undefined) {
-    const angle = data.angle;
-    $id('manual-steer-slider').value = angle;
-    $id('manual-steer-input').value = angle.toFixed(0);
-    $id('manual-steer-val').textContent = angle.toFixed(0) + '°';
+    manualSteerAz = data.angle;
+    bfAngles();
   }
 }
 
@@ -12080,7 +12124,15 @@ function buildSpacingInfo(factor, extra, apertureM, wavelength) {
   return html + warn;
 }
 
-// Calculate and display spacing factor (d/lambda)
+// Calculate and display spacing factor (d/lambda). Comes with every spectrum
+// frame: a line is written only when it changed (a rewrite lays the page out
+// again and takes the tooltip under the mouse away)
+const spacingShown = {};
+function putSpacing(el, html) {
+  if (spacingShown[el.id] === html && el.firstChild) return;
+  spacingShown[el.id] = html;
+  el.innerHTML = html;
+}
 function updateSpacingFactor() {
   const c = 299792458; // Speed of light in m/s
   const freqHz = currentCenterFreq * 1e6; // Convert MHz to Hz
@@ -12096,8 +12148,8 @@ function updateSpacingFactor() {
     const radiusM = radiusMm / 1000; // Convert mm to meters
     const ucaSpacing = 2 * radiusM * Math.sin(Math.PI / numElements);
     const ucaFactor = ucaSpacing / wavelength;
-    ucaEl.innerHTML = buildSpacingInfo(
-      ucaFactor, ` (${(ucaSpacing*1000).toFixed(1)}mm)`, 2 * radiusM, wavelength);
+    putSpacing(ucaEl, buildSpacingInfo(
+      ucaFactor, ` (${(ucaSpacing*1000).toFixed(1)}mm)`, 2 * radiusM, wavelength));
   }
 
   // ULA: inter-element spacing is directly the spacing value,
@@ -12107,8 +12159,8 @@ function updateSpacingFactor() {
     const spacingMm = parseFloat($id('els').value) || 30;
     const spacingM = spacingMm / 1000; // Convert mm to meters
     const ulaFactor = spacingM / wavelength;
-    ulaEl.innerHTML = buildSpacingInfo(
-      ulaFactor, '', (numElements - 1) * spacingM, wavelength);
+    putSpacing(ulaEl, buildSpacingInfo(
+      ulaFactor, '', (numElements - 1) * spacingM, wavelength));
   }
 
   // Patch / 3D: spacing = the largest nearest-neighbour distance (as in the
@@ -12122,8 +12174,8 @@ function updateSpacingFactor() {
     const apV = (Math.max(...zs) - Math.min(...zs)) / 1000;
     let html = buildSpacingInfo(dM / wavelength, ` (${(dM*1000).toFixed(1)}mm)`, apH / 1000, wavelength);
     if (apV > 0) html += `<br>Elevation resolution ~${Math.min(90, (wavelength / apV) * (180 / Math.PI) / 10).toFixed(1)}°`;
-    layEl.innerHTML = html;
-  } else if (layEl) layEl.innerHTML = '';
+    putSpacing(layEl, html);
+  } else if (layEl && layEl.firstChild) layEl.innerHTML = '';
 
   tplRender();   // the template's slot and best slot follow the radius, the frequency and the antennas
 }
@@ -14122,8 +14174,200 @@ function askForToken() {
     if (!t) { authDeclined = true; showLocked('Locked - reload to enter the access token'); return; }
     storeToken(t);
     try { if (ws && ws.readyState === 1) ws.send('AUTH:' + t); } catch (e) {}
+    if (rtc.state === 'connecting') rtcStop('off');   // (the receiver ignored an offer from before the token)
+    rtcStart();
     if (typeof offOnToken === 'function') offOnToken();   // 🗺 a save paused for the token goes on (OFFLINE MAPS)
   });
+}
+
+// ---- WEBRTC: the live data over UDP instead of the WebSocket (docs/dev/webrtc.md) ----
+// Setup Settings -> Connection, per browser (localStorage kraken_stream). The WebSocket stays: it carries the
+// commands, everything that has to arrive, and this link's offer / answer. The page opens three unordered
+// channels whose messages expire (RTC_LANES: ms); once all are open it says RTC_ON and the receiver sends the
+// spectrum, bearing colours, beams, live sweep, bearings, audio and decoder pictures there. Nothing for
+// RTC_QUIET_MS (the receiver says "still here" twice a second): RTC_OFF, TCP again, and another try later.
+// Each message: u8 flags, u8 0, u16 sequence number, then a message as on the WebSocket - 1: deflated;
+// 2: audio, u16 length + this packet + the one before it; 4: nothing, "still here". Back on its channel: the
+// number of the newest message here (rtcAck) - the receiver skips frames when that takes longer than it should.
+const RTC_LANES = {live: 200, audio: 120, video: 500};
+const RTC_QUIET_MS = 3000, RTC_CLOGGED_MS = 4000, RTC_ANSWER_MS = 45000, RTC_SETUP_MS = 10000, RTC_RETRY_MS = 15000, RTC_RETRY_MAX_MS = 300000;
+const rtc = {want: (() => { try { return localStorage.getItem('kraken_stream') === 'webrtc'; } catch (e) { return false; } })(),
+             state: 'off', why: '', pc: null, id: 0, at: 0, port: 0, answered: false, fresh: false, setupMs: 0, timer: 0, chan: {}, ack: {}, retryAt: 0, retryMs: RTC_RETRY_MS,
+             last: {}, got: 0, lost: 0,   // (got, lost: since the page opened, every link)
+             hist: [], rxAt: 0, chain: Promise.resolve(), deliver: null};
+function rtcChoose(v) {
+  rtc.want = v === 'webrtc';
+  try { localStorage.setItem('kraken_stream', rtc.want ? 'webrtc' : 'tcp'); } catch (e) {}
+  rtc.retryMs = RTC_RETRY_MS; rtc.fresh = false;
+  if (rtc.want) rtcStart();
+  else { rtcSend('RTC_OFF'); rtcStop('off'); }
+}
+function rtcSend(m) { try { if (ws && ws.readyState === 1) ws.send(m); } catch (e) {} }
+// closed on this side; the receiver goes on over the WebSocket by itself (or was told RTC_OFF)
+function rtcStop(state, why) {
+  clearTimeout(rtc.timer);
+  const pc = rtc.pc;
+  rtc.pc = null;
+  if (pc) { try { pc.close(); } catch (e) {} }
+  rtc.id++;
+  rtc.state = state; rtc.why = why || ''; rtc.retryAt = 0;
+  rtcAudio();
+  rtcRender();
+}
+function rtcFail(why) {
+  rtcSend('RTC_OFF');
+  rtcStop('failed', why);
+  if (!rtc.want) return;
+  rtc.retryAt = Date.now() + rtc.retryMs;
+  rtc.timer = setTimeout(rtcStart, rtc.retryMs);
+  rtc.retryMs = Math.min(RTC_RETRY_MAX_MS, rtc.retryMs * 2);
+  rtcRender();
+}
+async function rtcStart() {
+  if (!rtc.want || rtc.state === 'connecting' || rtc.state === 'on' || !ws || ws.readyState !== 1) return;
+  if (typeof RTCPeerConnection !== 'function') { rtcStop('failed', 'This browser has no WebRTC'); return; }
+  rtcStop('connecting');
+  const id = rtc.id;
+  try {
+    const pc = rtc.pc = new RTCPeerConnection();   // (no STUN / TURN server: only the receiver itself)
+    let open = 0;
+    rtc.last = {}; rtc.chan = {}; rtc.hist = []; rtc.answered = false; rtc.at = Date.now();
+    for (const [name, ms] of Object.entries(RTC_LANES)) {
+      const c = pc.createDataChannel(name, {ordered: false, maxPacketLifeTime: ms});
+      c.binaryType = 'arraybuffer';
+      rtc.chan[name] = c;
+      c.onmessage = e => { if (rtc.id === id) rtcOnData(name, e.data); };
+      c.onopen = () => {
+        if (rtc.id !== id || ++open < Object.keys(RTC_LANES).length) return;
+        rtcSend('RTC_ON:' + id);
+        rtc.state = 'on'; rtc.at = rtc.rxAt = Date.now();
+        rtcAudio(); rtcRender();
+      };
+      c.onclose = () => { if (rtc.id === id) rtcFail('The UDP connection closed'); };
+    }
+    await pc.setLocalDescription(await pc.createOffer());
+    if (rtc.id === id) rtcSend('RTC_OFFER:' + id + ':' + (SWP_Z_OK ? 1 : 0) + ':' + pc.localDescription.sdp);
+  } catch (e) {
+    if (rtc.id === id) rtcFail('WebRTC could not start in this browser');
+  }
+}
+// No answer yet: it waits behind what the WebSocket has queued on a slow link (430 KB = 17 s at 200 kbit/s), and
+// so would the UDP connection itself. Once per try: a new WebSocket, the queue goes with the old one
+function rtcUnclog() {
+  rtc.fresh = true;
+  const s = ws, closed = s && s.onclose;
+  if (!s || !closed) return;
+  s.onmessage = s.onclose = s.onerror = null;
+  try { s.close(); } catch (e) {}
+  closed();   // (connects again in 2 s)
+}
+async function rtcOnMsg(m) {
+  if (m.id !== rtc.id || !rtc.pc) return;
+  rtc.port = m.port | 0;
+  if (m.error !== undefined) { rtcFail('Refused: ' + m.error); return; }
+  if (m.closed !== undefined) { rtcFail('The UDP connection was lost'); return; }
+  if (typeof m.answer !== 'string') return;
+  // (a slow link's queue: the connection takes several times as long as the answer did)
+  rtc.answered = true; rtc.setupMs = Math.max(RTC_SETUP_MS, 3 * (Date.now() - rtc.at)); rtc.at = Date.now();
+  const pc = rtc.pc, id = rtc.id;
+  try {
+    await pc.setRemoteDescription({type: 'answer', sdp: m.answer});
+    // the address this page came from: behind Docker or a port forward the receiver doesn't know it
+    const h = location.hostname.replace(/^\[|\]$/g, ''), ip = h === 'localhost' ? '127.0.0.1' : h;
+    if (/^[\d.]+$|:/.test(ip) && !m.answer.includes(' ' + ip + ' '))
+      await pc.addIceCandidate({candidate: 'candidate:99 1 UDP 2122317823 ' + ip + ' ' + rtc.port + ' typ host', sdpMLineIndex: 0});
+  } catch (e) {
+    if (rtc.id === id) rtcFail('The receiver\'s answer could not be used');
+  }
+}
+// UDP gets through (ICE is done): what is left of the handshake only needs time
+function rtcReached() { return !!rtc.pc && /^(connected|completed)$/.test(rtc.pc.iceConnectionState); }
+// every second: a link that never came up, one that went quiet; the share lost over the last 10 s
+function rtcTick() {
+  const now = Date.now();
+  if (rtc.state === 'connecting' && !rtc.answered && !rtc.fresh && now - rtc.at > RTC_CLOGGED_MS) rtcUnclog();
+  else if (rtc.state === 'connecting' && now - rtc.at > (rtc.answered && !rtcReached() ? rtc.setupMs : RTC_ANSWER_MS))
+    rtcFail(rtcReached() ? 'The connection is too slow for UDP' : rtc.answered ? 'UDP port ' + rtc.port + ' can\'t be reached' : 'The receiver doesn\'t answer (an older version?)');
+  else if (rtc.state === 'on' && now - rtc.rxAt > RTC_QUIET_MS) rtcFail('UDP stopped getting through');
+  else if (rtc.state === 'on') {
+    rtc.fresh = false;
+    if (now - rtc.at > 60000) rtc.retryMs = RTC_RETRY_MS;
+    rtc.hist.push([rtc.got, rtc.lost]);
+    if (rtc.hist.length > 11) rtc.hist.shift();
+  }
+  if (setDlgIsNet()) rtcRender();
+}
+setInterval(rtcTick, 1000);
+// packets in this lane's order: how many went missing before this one (0 = none), -1 = late, not used
+function rtcSeq(lane, seq) {
+  const last = rtc.last[lane];
+  rtc.got++;
+  if (last === undefined) { rtc.last[lane] = seq; return 0; }
+  const d = (seq - last) & 0xffff;
+  if (d === 0 || d > 0x8000) { rtc.lost = Math.max(0, rtc.lost - 1); return -1; }   // (counted as lost when it was skipped)
+  rtc.last[lane] = seq;
+  rtc.lost += d - 1;
+  return d - 1;
+}
+// the newest message we have of a lane, told to the receiver: what tells it when it sends too much
+function rtcAck(lane) {
+  if (rtc.ack[lane]) return;
+  const id = rtc.id;
+  rtc.ack[lane] = setTimeout(() => {
+    rtc.ack[lane] = 0;
+    const c = rtc.chan[lane];
+    if (rtc.id !== id || !c || c.readyState !== 'open') return;
+    const b = new DataView(new ArrayBuffer(2));
+    b.setUint16(0, rtc.last[lane], true);
+    try { c.send(b.buffer); } catch (e) {}
+  }, 10);
+}
+// live data still queued in the WebSocket when UDP took over: older than what we have
+function rtcStale(d) {
+  return rtc.state === 'on' && typeof d !== 'string' && d.byteLength >= 4 && [1, 3, 4, 7, 9].includes(new DataView(d).getUint32(0, true));
+}
+function rtcOnData(lane, buf) {
+  if (!(buf instanceof ArrayBuffer) || buf.byteLength < 4 || !rtc.deliver) return;
+  const v = new DataView(buf), flags = v.getUint8(0), miss = rtcSeq(lane, v.getUint16(2, true));
+  rtc.rxAt = Date.now();
+  net.rx += buf.byteLength;
+  if (lane !== 'audio') rtcAck(lane);
+  if (miss < 0 || flags & 4) return;
+  if (flags & 2) {
+    if (buf.byteLength < 6) return;
+    const n = v.getUint16(4, true), cur = buf.slice(6, 6 + n), prev = buf.slice(6 + n);
+    if (cur.byteLength < n) return;
+    if (miss > 0) {
+      if (miss > 1) audioConceal(Math.min(miss - 1, 5));   // (more than the packet before is gone)
+      if (prev.byteLength) rtc.deliver({data: prev});
+    }
+    rtc.deliver({data: cur});
+    return;
+  }
+  // inflated side by side, handed on in order (a frame's colours come right before it)
+  const id = rtc.id, body = flags & 1 ? swpInflate(new Uint8Array(buf, 4)) : buf.slice(4);
+  if (flags & 1) body.catch(() => {});
+  rtc.chain = rtc.chain.then(() => body).then(b => { if (rtc.id === id) rtc.deliver({data: b}); }).catch(() => {});
+}
+// what the audio keeps in hand: a packet that is late is lost here, not waited for
+function rtcAudio() { if (typeof audioEngine === 'object' && audioEngine) audioEngine.setBase(rtc.state === 'on' ? 0.08 : 0.15); }
+function setDlgIsNet() { const p = document.querySelector('.set-pane[data-t="net"]'); return !!p && p.offsetParent !== null; }
+function rtcRender() {
+  const sel = $id('set-rtc'), el = $id('set-rtc-msg');
+  if (!sel || !el) return;
+  sel.value = rtc.want ? 'webrtc' : 'tcp';
+  let t = '';
+  if (rtc.state === 'on') {
+    const a = rtc.hist[0] || [0, 0], got = rtc.got - a[0], lost = rtc.lost - a[1], all = got + lost;
+    t = 'Streaming over UDP' + (all > 20 ? ', ' + (100 * lost / all).toFixed(1) + ' % lost now' : '');
+  } else if (rtc.state === 'connecting') t = 'Connecting…';
+  else if (rtc.state === 'failed')
+    t = rtc.why + ' - using TCP' + (rtc.retryAt ? ', next try in ' + Math.max(0, Math.ceil((rtc.retryAt - Date.now()) / 1000)) + ' s' : '');
+  else if (rtc.want) t = 'Waiting for the receiver';
+  if (el.textContent !== t) el.textContent = t;
+  const sum = rtc.got + rtc.lost, tot = $id('set-rtc-total');
+  const u = sum ? 'Lost: ' + rtc.lost.toLocaleString('en') + ' (' + (100 * rtc.lost / sum).toFixed(2) + ' %) of ' + sum.toLocaleString('en') + ' packets' : '';
+  if (tot && tot.textContent !== u) tot.textContent = u;
 }
 
 // ---- NETWORK RATE: the Display box's "Data rate", every mode ----
@@ -14180,6 +14424,11 @@ function netFmt(bps) {
   if (bps < 999500) { const k = bps / 1000; return (k >= 9.95 ? String(Math.round(k)) : String(+k.toFixed(1))) + ' KB/s'; }
   const m = bps / 1e6;
   return String(m >= 10 ? +m.toFixed(1) : +m.toFixed(2)) + ' MB/s';
+}
+// the computer's line at the top right: always kB/s; "≤" = counted by this page after decompression
+function netKb() {
+  const r = netRates(), k = r ? r.down / 1000 : NaN;
+  return !(k >= 0) ? '-' : (r.src === 'page' ? '≤ ' : '') + (k >= 9.95 ? Math.round(k) : k.toFixed(1)) + ' kB/s';
 }
 // Sweep mode with sets (round 7, the orchestrator's run on the Pi: the whole range at 146 Hz, a 4 s sweep,
 // Full shown 2.41 MB/s three seconds of four and 4.79 the fourth, the wire's mean 3.00): a set is one burst
@@ -14305,6 +14554,7 @@ function connect() {
     const token = storedToken();
     if (token) { try { ws.send("AUTH:" + token); } catch (e) {} }
     netAsk();   // the Display box's "Data rate": this connection's counters from the receiver (after AUTH)
+    rtcStart();   // the live data over UDP, when chosen (WEBRTC): before the lists are asked for, its answer would wait behind them
 
     const connEl = $id('status-connection');
     if (connEl) {
@@ -14333,7 +14583,9 @@ function connect() {
 
     // 🗂 Decoder Logging settings + disk space (then every 2 s)
     setTimeout(() => send('GET_DECODER_LOG'), 850);
-    setTimeout(() => send('PLAYBACK_LIST'), 870);
+    // (the largest list, 180 KB: after a WebRTC link is up, which would wait behind it on a slow connection)
+    const s0 = ws, list = () => { if (ws === s0) { if (rtc.state === 'connecting') setTimeout(list, 500); else send('PLAYBACK_LIST'); } };
+    setTimeout(list, 870);
     setTimeout(() => send('GET_RECORDER'), 890);
     setTimeout(() => send('GET_VOICE2TEXT'), 860);
     // ✈ Array calibration (then every 2 s)
@@ -14364,6 +14616,7 @@ function connect() {
   
   ws.onclose=()=>{
     netOnClose();   // (no rate without a connection)
+    rtcStop('off');
     swpGainRender(); swpDrawSoon();   // ("not connected": the receiver's word isn't current)
     pwOnClose();
     sigSocketDown();   // (Signal ID: no "not on this receiver" while the socket is down)
@@ -14379,15 +14632,18 @@ function connect() {
   };
   
   ws.onmessage=(e)=>{
-    // the Display box's "Data rate" - the one place every message passes: a binary one's bytes, a text
-    // one's characters (JSON, nearly all ASCII: = its UTF-8 bytes)
-    const d0 = e.data;
-    net.rx += typeof d0 === 'string' ? d0.length : (d0 && d0.byteLength) || 0;
+    // (the network rate, without the receiver's counters: a binary message's bytes, a text one's characters;
+    // what comes over WebRTC is counted in rtcOnData)
+    net.rx+=typeof e.data==='string'?e.data.length:(e.data&&e.data.byteLength)||0;
+    if(!rtcStale(e.data))rtc.deliver(e);
+  };
+  rtc.deliver=(e)=>{   // a message, from the WebSocket or over WebRTC (WEBRTC section)
     try {
       // Check if it's a text message (JSON control message)
       if(typeof e.data === 'string') {
         try {
           const msg = JSON.parse(e.data);
+          if (msg.rtc && typeof msg.rtc === 'object') { rtcOnMsg(msg.rtc); return; }   // (WEBRTC)
           if (msg.net && typeof msg.net === 'object') { netOnStats(msg.net); return; }   // (NET_STATS: the Display box's "Data rate")
 
           // API auth (see askForToken)
@@ -17433,7 +17689,14 @@ function swpOnFrame(v, buf) {
   }
   const u8 = new Uint8Array(buf, 64, n), mags = new Float32Array(n);
   for (let i = 0; i < n; i++) mags[i] = u8[i] * (120 / 255);
+  const was = swp.fr;
   swp.fr = {flags, tun, seq, sweeps, start, stop, p0, step, prog: Math.max(0, Math.min(1, prog || 0)), dur: dur > 0 ? dur : 0, grid, mags, t: Date.now()};
+  // over WebRTC the frame of a completed sweep comes by the WebSocket, maybe after newer ones: its waterfall line only
+  if (rtc.state === 'on' && was && was.grid === grid && sweeps < was.sweeps && Date.now() - was.t < 2000) {
+    if (flags & 2) { netSweepMark(); swpWfLine(); }
+    swp.fr = was;
+    return;
+  }
   if (flags & 2) swp.done = {g: grid, s: sweeps};   // (the newest sweep completed here: the trace's full set must be of it)
   // the Display box's "Data rate" over whole sweeps: a mark at each sweep completed; a pause starts anew
   if (flags & 4) netMarksReset(); else if (flags & 2) netSweepMark();
@@ -18080,7 +18343,7 @@ swpStatus();
 // colours what it covers.
 // ============================================================================
 const BIN_DOA_FRESH_MS = 400;
-let binDoaHelloOk = false, binDoaHelloTries = 0, binDoaHelloTimer = null;
+let binDoaHelloOk = false, binDoaTaken = false, binDoaHelloTries = 0, binDoaHelloTimer = null;
 // hue of a MUSIC azimuth: its bearing from north (360 - az) - N red, E green, S cyan, W violet
 const binDoaLut = (() => {
   const t = new Uint8Array(360 * 3);
@@ -18167,16 +18430,19 @@ function binDoaShowState() {
 }
 function binDoaOnState(s) {
   binDoaHelloOk = true;
+  if (s.view) binDoaTaken = true;
   binDoaState = s;
   if (!!s.on !== binDoaOn) binDoaApply(!!s.on); else binDoaShowState();
   if (s.state !== 'running') binDoaFrame = null;
 }
-// once per connection: this page takes type 9 (resent until the receiver
-// answers - it drops messages before AUTH; an older one never answers)
+// once per connection: this page takes type 9 (resent until the receiver's
+// answer, "view": it drops messages before AUTH, and a state it tells every
+// page is no answer - taken for one, the page never asked and nothing was
+// coloured. An older receiver's answer has no "view", or never comes)
 function binDoaHello(reset) {
-  if (reset) { binDoaHelloOk = false; binDoaHelloTries = 0; binDoaFrame = null; clearTimeout(binDoaHelloTimer); }
+  if (reset) { binDoaHelloOk = binDoaTaken = false; binDoaHelloTries = 0; binDoaFrame = null; clearTimeout(binDoaHelloTimer); }
   binDoaHelloTimer = setTimeout(() => {
-    if (binDoaHelloOk) return;
+    if (binDoaTaken) return;
     if (ws && ws.readyState === 1) { try { ws.send('BIN_DOA_VIEW:1'); } catch (e) {} }
     binDoaHelloTries++;
     binDoaShowState();
@@ -27468,7 +27734,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-codec2`,
   // and its API key (below), the decoders' voice codecs and plugins
   // (digOnCodecs, aiRenderPlugins), Decoder Logging (dlOnStatus), Voice to
   // Text (v2tRenderBox, in the "🗣 VOICE TO TEXT" section), the assistant's
-  // setup state (setDlgAi), the web UI's HTTPS certificate (certSectionUpdate,
+  // setup state (setDlgAi), Connection: TCP or WebRTC (rtcRender, WEBRTC), the web UI's HTTPS certificate (certSectionUpdate,
   // the HTTPS CERTIFICATE section),
   // System: restart / shut down from the page (setDlgSys, ⏻ POWER), a Raspberry
   // Pi's WiFi country (setDlgWifi) and
@@ -27490,6 +27756,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-codec2`,
     }
     if (t === 'ai') setDlgAi();
     if (t === 'cert') certSectionUpdate();
+    if (t === 'net') rtcRender();
     if (t === 'sys') { setDlgSys(); setDlgWifi(); }
     if (t === 'upd') updRender();
   }
@@ -46114,7 +46381,7 @@ pacman -S --needed mingw-w64-ucrt-x86_64-codec2`,
               let x = xb + xoff[k];
               x -= RB * Math.floor(x / RB);
               let i = x | 0;
-              if (i >= RB) i -= RB;
+              if (i >= RB) { i -= RB; x -= RB; }   // (x goes round with i, or the fraction is 720)
               L[k * cells + c] += ell[i] + (x - i) * (ell[i + 1] - ell[i]);
             }
           }
@@ -49925,12 +50192,19 @@ function updateCalIndicator(phaseState, noiseOn, wideband, cooldownActive) {
         }
         parts.push('CPU ' + h.cpu_pct.toFixed(0) + '%');
         parts.push('RAM ' + (h.ram_used/1024).toFixed(1) + '/' + (h.ram_total/1024).toFixed(1) + 'G');
+        const ld = status.load;
+        $id('load-save-row').style.display = ld ? '' : 'none';
+        if (ld) $id('load-save').checked = ld.on;
+        if (ld && ld.level > 0) parts.push('<span style="color:#e3a842" title="' +
+          (ld.why === 'memory' ? 'Little free memory' : ld.why === 'cpu' ? 'The CPU is busy' : 'The computer can\'t keep up') +
+          ': the spectrum and other extras are slowed down">Saving load</span>');
         if (typeof h.disk_free_mb === 'number' && h.disk_free_mb >= 0) parts.push((/Raspberry/.test(h.model || '') ? 'SD ' : 'Disk ') + (h.disk_free_mb / 1024).toFixed(h.disk_free_mb < 10240 ? 1 : 0) + 'G');
+        parts.push('Net <span class="hw-net">' + netKb() + '</span>');
         el.innerHTML = parts.join(' \u2502 ');
         // name the computer: "RPi 5" on a Raspberry Pi, "Host" elsewhere
         const m = /Raspberry Pi (?:Compute Module )?(\d+)/.exec(h.model || '');
         $id('hw-lbl').textContent = m ? 'RPi ' + m[1] : 'Host';
-        $id('hw-chip').title = (h.model ? h.model + ' - ' : '') + 'CPU temperature, CPU load, memory, free storage (click for the history charts, the log settings and the CSV download)';
+        $id('hw-chip').title = (h.model ? h.model + ' - ' : '') + 'CPU temperature, CPU load, memory, free storage, network data to this browser (click for the history charts, the log settings and the CSV download)';
         // worst alarm (temperature / memory / storage / supply voltage) colours the field
         const hal = Object.values(h.alarms || {});
         const hworst = hal.includes('alarm') ? 'alarm' : hal.includes('warn') ? 'warn' : 'ok';

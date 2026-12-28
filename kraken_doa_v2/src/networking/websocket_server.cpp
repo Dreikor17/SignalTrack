@@ -1,4 +1,7 @@
 #include "sweep.hpp"
+#include "load_guard.hpp"
+#include "networking/rtc_link.hpp"
+#include "networking/gz_cache.hpp"
 #include "networking/websocket_server.hpp"
 #include "networking/net_stats.hpp"
 #include "ai_mcp.hpp"
@@ -96,6 +99,7 @@ struct PerSocketData {
     bool sweep_dirty = false;
     uint64_t sweep_version = 0;
     uint32_t sweep_completions = 0;
+    int64_t sweep_line_ms = 0;    // when the last completed sweep's frame went out
     uint32_t sweep_overview = 0;   // SWEEP_OVERVIEW:<points> (0 = off): the whole range with each completed sweep
     // SWEEP_FULL:1 - the whole range at the sweep's own bins (type 11) with each
     // completed sweep, in parts paced by this socket's buffer, one set at a time
@@ -110,6 +114,14 @@ struct PerSocketData {
     size_t full_off = 0;
     uint32_t full_id = 0;
     uint8_t full_flags = 0;
+    // WebRTC (RTC_OFFER:, rtc_link.hpp): the live streams over UDP. rtc_on = the page
+    // said its channels are open (RTC_ON:); until then, and once the link is gone,
+    // everything goes over this socket
+    std::shared_ptr<rtclink::Link> rtc;
+    uint32_t rtc_id = 0;          // the page's number of the attempt
+    bool rtc_on = false;
+    bool rtc_said = false;        // RTC_ON: came; the receiver's side may not have every channel yet
+    uint64_t rtc_tx = 0, rtc_rx = 0;   // bytes of its earlier links (NET_STATS)
     uint64_t page_serial = 0;     // this socket's number (WebSocketServer::send_to_page): grows at every open, never reused
 };
 
@@ -178,13 +190,26 @@ bool request_allowed(uWS::HttpRequest* req) {
            });
 }
 
-template <typename Res>
-void refuse_request(Res* res, uWS::HttpRequest* req) {
+// at most one line per 10 s: a page of another site can ask in a loop
+void log_refused(uWS::HttpRequest* req) {
+    static std::atomic<int64_t> next_log_ms{0};
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now < next_log_ms.load(std::memory_order_relaxed)) return;
+    next_log_ms.store(now + 10000, std::memory_order_relaxed);
     std::cerr << "[WS] Refused cross-origin / unknown-host request (Host: "
               << req->getHeader("host") << ", Origin: " << req->getHeader("origin")
               << ") - set KRAKEN_ALLOWED_HOSTS to allow a name" << std::endl;
+}
+
+template <typename Res>
+void refuse_request(Res* res, uWS::HttpRequest* req) {
+    log_refused(req);
     res->writeStatus("403 Forbidden")->end("request refused");
 }
+
+// a text message worth deflating (the test-signal catalogue is 180 KB, the plugin list 70: ~10 s of a 200 kbit/s link)
+bool big_text(string_view m) { return m.size() >= 2048; }
 
 constexpr int MAX_WS_CLIENTS = 32;
 
@@ -203,6 +228,8 @@ std::unordered_set<ClientWS*> g_spec_sockets;  // sockets with spectrum views (u
 std::unordered_set<ClientWS*> g_video_sockets;  // sockets subscribed to decoder video (uWS loop only)
 std::unordered_set<ClientWS*> g_bin_doa_sockets;  // 🎨 sockets taking type 9 (uWS loop only)
 std::unordered_set<ClientWS*> g_sweep_sockets;    // sockets with a sweep view, type 10 (uWS loop only)
+std::unordered_map<uint64_t, ClientWS*> g_page_by_serial;
+std::unordered_set<ClientWS*> g_rtc_sockets;      // sockets whose live streams go over WebRTC (uWS loop only)
 std::unordered_map<std::string, std::pair<int, int64_t>> g_auth_failures;  // ip -> (count, window start)
 
 // Bearing history's pages (bearing_history.hpp; uWS loop only): those that
@@ -229,7 +256,7 @@ void bh_page_command(ClientWS* ws, string_view message) {
         loop->defer([ws, serial, msg = std::move(msg), binary]() {
             auto it = g_bh_pages.find(ws);
             if (it == g_bh_pages.end() || it->second.serial != serial) return;   // gone meanwhile
-            ws->send(msg, binary ? uWS::BINARY : uWS::TEXT, binary);
+            ws->send(msg, binary ? uWS::BINARY : uWS::TEXT, binary || big_text(msg));
         });
     }, serial);
 }
@@ -308,14 +335,120 @@ void apply_subscriptions(WS* ws, uint32_t mask) {
     // a page with spectrum views is sent its own spectra (send_spectrum_views)
     if ((mask & SUB_FFT) && !ws->getUserData()->spec_views) ws->subscribe(TOPIC_FFT);
     else ws->unsubscribe(TOPIC_FFT);
-    if (mask & SUB_AUDIO) ws->subscribe(TOPIC_AUDIO); else ws->unsubscribe(TOPIC_AUDIO);
-    if (mask & SUB_DOA)   ws->subscribe(TOPIC_DOA);   else ws->unsubscribe(TOPIC_DOA);
+    // (over WebRTC the timers send these to each page: rtc_each)
+    const bool rtc = ws->getUserData()->rtc_on;
+    if ((mask & SUB_AUDIO) && !rtc) ws->subscribe(TOPIC_AUDIO); else ws->unsubscribe(TOPIC_AUDIO);
+    if ((mask & SUB_DOA) && !rtc)   ws->subscribe(TOPIC_DOA);   else ws->unsubscribe(TOPIC_DOA);
     // publish_video sends per socket (its own backpressure drop), so track the
     // subscribers in a set rather than relying on the topic alone
     if (mask & SUB_VIDEO) { ws->subscribe(TOPIC_VIDEO); g_video_sockets.insert(ws); }
     else { ws->unsubscribe(TOPIC_VIDEO); g_video_sockets.erase(ws); }
     // the video plugins render / encode / send only while someone watches
     dig::set_video_wanted(!g_video_sockets.empty());
+}
+
+// --- WebRTC (docs/dev/webrtc.md): a page's live streams over UDP -------------
+constexpr unsigned SPEC_MAX_BUFFERED = 256 * 1024;   // a frame skipped past this (types 7 / 9 / 10)
+
+// a live message: over WebRTC when this page uses it and the message fits, else here
+template<typename WS>
+void send_live(WS* ws, string_view msg, bool compress, rtclink::Lane lane = rtclink::LIVE) {
+    PerSocketData* ud = ws->getUserData();
+    if (ud->rtc_on && ud->rtc->send(lane, msg, compress)) return;
+    ws->send(msg, uWS::BINARY, compress);
+}
+// the link is behind: this tick's frame is skipped
+template<typename WS>
+bool live_behind(WS* ws) {
+    PerSocketData* ud = ws->getUserData();
+    if (ud->rtc_on) return ud->rtc->behind(rtclink::LIVE);
+    if (!ud->rtc) return ws->getBufferedAmount() > SPEC_MAX_BUFFERED;
+    // (while the link is being set up a slow connection gets no more: the answer, and the link itself, wait behind it)
+    return ws->getBufferedAmount() > 0 || net_stats::unsent(static_cast<int>(us_poll_fd(reinterpret_cast<us_poll_t*>(ws)))) > 16 * 1024;
+}
+// back to this socket (the link closed, a new offer, RTC_OFF)
+template<typename WS>
+void rtc_drop(WS* ws) {
+    PerSocketData* ud = ws->getUserData();
+    if (ud->rtc) {
+        ud->rtc_tx += ud->rtc->tx_bytes();
+        ud->rtc_rx += ud->rtc->rx_bytes();
+        ud->rtc->close();
+        ud->rtc.reset();
+    }
+    g_rtc_sockets.erase(ws);
+    ud->rtc_said = false;
+    if (ud->rtc_on) {
+        ud->rtc_on = false;
+        apply_subscriptions(ws, ud->sub_mask);
+    }
+}
+// the page `serial`, if its attempt `id` is still the current one (a library thread's news, on the loop)
+template<typename F>
+void rtc_page(uint64_t serial, uint32_t id, F&& f) {
+    const auto it = g_page_by_serial.find(serial);
+    if (it != g_page_by_serial.end() && it->second->getUserData()->rtc && it->second->getUserData()->rtc_id == id) f(it->second);
+}
+// the live streams go over the link once the page said its channels are open (RTC_ON:) and all are open here too:
+// the two come in either order (a channel's opening message can be lost and sent again)
+template<typename WS>
+void rtc_go(WS* ws) {
+    PerSocketData* ud = ws->getUserData();
+    if (!ud->rtc_said || ud->rtc_on || !ud->rtc || !ud->rtc->ready()) return;
+    ud->rtc_on = true;
+    g_rtc_sockets.insert(ws);
+    apply_subscriptions(ws, ud->sub_mask);
+}
+string rtc_json(uint32_t id, const char* key, const string& value) {
+    return "{\"rtc\":{\"id\":" + std::to_string(id) + ",\"port\":" + std::to_string(net_ports::web()) + ",\"" + key + "\":\"" +
+           json_escape(value) + "\"}}";
+}
+// RTC_OFFER:<id>:<1 = the page inflates>:<SDP> -> {"rtc":{"id","port","answer"}} or {"rtc":{"id","port","error"}};
+// {"rtc":{"id","port","closed"}} when the link ends later. A new offer replaces the old link
+template<typename WS>
+void handle_rtc_offer(WS* ws, string_view args) {
+    PerSocketData* ud = ws->getUserData();
+    uint32_t id = 0;
+    const auto n = std::from_chars(args.data(), args.data() + args.size(), id);
+    const size_t at = static_cast<size_t>(n.ptr - args.data());
+    if (n.ec != std::errc() || args.size() < at + 4 || args[at] != ':' || args[at + 2] != ':') return;
+    rtc_drop(ws);
+    ud->rtc_id = id;
+    const uint64_t serial = ud->page_serial;
+    rtclink::Events ev;
+    ev.answer = [serial, id](string sdp) {
+        if (!loop) return;
+        loop->defer([serial, id, m = rtc_json(id, "answer", sdp)] { rtc_page(serial, id, [&](ClientWS* w) { w->send(m, uWS::TEXT); }); });
+    };
+    ev.ready = [serial, id] {
+        if (loop) loop->defer([serial, id] { rtc_page(serial, id, [](ClientWS* w) { rtc_go(w); }); });
+    };
+    ev.closed = [serial, id](string why) {
+        if (!loop) return;
+        loop->defer([serial, id, m = rtc_json(id, "closed", why)] {
+            rtc_page(serial, id, [&](ClientWS* w) { rtc_drop(w); w->send(m, uWS::TEXT); });
+        });
+    };
+    string err;
+    ud->rtc = rtclink::Link::open(string(args.substr(at + 3)), net_ports::web(), args[at + 1] == '1', std::move(ev), &err);
+    if (!ud->rtc) ws->send(rtc_json(id, "error", err), uWS::TEXT);
+}
+// RTC_ON:<id> - the page's channels are open
+template<typename WS>
+void handle_rtc_on(WS* ws, string_view arg) {
+    PerSocketData* ud = ws->getUserData();
+    if (!ud->rtc || arg != std::to_string(ud->rtc_id)) return;
+    ud->rtc_said = true;
+    rtc_go(ws);
+}
+// a shared message (audio, bearings) to the pages that take it over WebRTC
+void rtc_each(uint32_t sub, const string& msg) {
+    for (ClientWS* ws : g_rtc_sockets) {
+        PerSocketData* ud = ws->getUserData();
+        if (!(ud->sub_mask & sub)) continue;
+        if (sub == SUB_AUDIO) ud->rtc->send_audio(msg);
+        else send_live(ws, msg, true);
+    }
 }
 
 // FFT_VIEW:<display>:<seq>:<lo Hz>:<hi Hz>:<points> (see .message). A bad one
@@ -364,8 +497,6 @@ void handle_fft_view(WS* ws, string_view args) {
         apply_subscriptions(ws, ud->sub_mask ? ud->sub_mask : SUB_ALL);  // off the shared broadcast
     }
 }
-
-constexpr unsigned SPEC_MAX_BUFFERED = 256 * 1024;   // a frame skipped past this (types 7 / 9 / 10)
 
 // the windows the sweep pages show, for Signal ID's choice of round (R4: a page's zoomed window first)
 // and its list's order (R11) - sweep::set_page_views (uWS loop only)
@@ -466,7 +597,6 @@ void handle_sweep_full(WS* ws, string_view arg) {
 std::unordered_set<ClientWS*> g_net_sockets;   // sockets with NET_STATS on (uWS loop only)
 // WebSocketServer::send_to_page: the open sockets by their serial (uWS loop only). A serial is never
 // given twice, so an answer for a page that closed never reaches a later socket at the same address
-std::unordered_map<uint64_t, ClientWS*> g_page_by_serial;
 uint64_t g_page_serial_next = 0;
 thread_local uint64_t g_page_serial_cur = 0;   // the page whose command is being handled (0 = none)
 template<typename WS>
@@ -477,6 +607,11 @@ void send_net_stats(WS* ws, int64_t now) {
     // (a uWS WebSocket is its us_socket_t; an SSL socket's struct begins with it,
     // and that with the poll: the TCP descriptor under the TLS)
     if (!net_stats::read(static_cast<int>(us_poll_fd(reinterpret_cast<us_poll_t*>(ws))), c)) return;
+    // (what went over WebRTC, this link's and the earlier ones': like TCP's count without the IP headers)
+    const uint64_t rtc_tx = ud->rtc_tx + (ud->rtc ? ud->rtc->tx_bytes() : 0);
+    c.tx_acked += rtc_tx;
+    c.tx_sent += rtc_tx;
+    c.rx += ud->rtc_rx + (ud->rtc ? ud->rtc->rx_bytes() : 0);
     char b[160];
     if (c.has_sent)
         snprintf(b, sizeof b, "{\"net\":{\"tx_bytes\":%llu,\"tx_sent\":%llu,\"rx_bytes\":%llu,\"t_ms\":%lld}}",
@@ -590,14 +725,21 @@ void send_sweep_views() {
             ud->levels_gen = lgen;
             if (ud->sweep_full) ud->full_snapshot = true;
         }
-        if (!(ud->sub_mask & SUB_FFT) || ws->getBufferedAmount() > SPEC_MAX_BUFFERED) continue;
+        if (!(ud->sub_mask & SUB_FFT)) continue;
         const bool completes = ud->sweep_completions != done;
+        // a completed sweep's frame is a waterfall line: when they are far apart it goes here, it has to arrive;
+        // a narrow range completes a sweep with every frame, and one line lost is not seen
+        const int64_t now = steady_ms();
+        const bool sure = completes && now - ud->sweep_line_ms > 300;
+        if (sure ? ws->getBufferedAmount() > SPEC_MAX_BUFFERED : live_behind(ws)) continue;
         if (!ud->sweep_dirty && !completes && ud->sweep_version == ver) continue;
         string ov;
         const string m = sweep::build_frame(ud->sweep, completes, ud->sweep_overview, &ov);
         if (m.empty()) continue;
         if (!ov.empty()) ws->send(ov, uWS::BINARY, true);   // (the overview first: the page pairs them by sweeps)
-        ws->send(m, uWS::BINARY, true);
+        if (sure || !ov.empty()) ws->send(m, uWS::BINARY, true);
+        else send_live(ws, m, true);
+        if (completes) ud->sweep_line_ms = now;
         if (completes && ud->sweep_full) ud->full_due = true;   // (its full set follows, paced)
         ud->sweep_dirty = false;
         ud->sweep_version = ver;
@@ -675,7 +817,7 @@ void send_spectrum_views(const SpectrumSnapshot& snap, const vector<BeamformedSp
     const int last = snap.independent ? std::min<int>(snap.channels, MAX_CHANNELS) : 0;
     for (ClientWS* ws : g_spec_sockets) {
         PerSocketData* ud = ws->getUserData();
-        if (!(ud->sub_mask & SUB_FFT) || ws->getBufferedAmount() > SPEC_MAX_BUFFERED) continue;
+        if (!(ud->sub_mask & SUB_FFT) || live_behind(ws)) continue;
         for (int d = first; d <= last; d++) {
             const auto& v = ud->views[d];
             // 🎨 the bearing spectrum (coherent mode): type 9 for the same
@@ -687,13 +829,13 @@ void send_spectrum_views(const SpectrumSnapshot& snap, const vector<BeamformedSp
                                                                   brg ? &cut : nullptr);
             if (brg && !m.empty()) {
                 const string b = bin_doa::build_frame(snap.disp[0], cut, v.seq);
-                if (!b.empty()) ws->send(b, uWS::BINARY, true);
+                if (!b.empty()) send_live(ws, b, true);
             }
-            if (!m.empty()) ws->send(m, uWS::BINARY, true);
+            if (!m.empty()) send_live(ws, m, true);
         }
         for (const auto& bf : bfs) {
             const string m = MessageBuilders::build_beamformed_fft_message(bf, ud->main_step_hz);
-            if (!m.empty()) ws->send(m, uWS::BINARY, true);
+            if (!m.empty()) send_live(ws, m, true);
         }
     }
 }
@@ -740,7 +882,7 @@ void subscribe_and_sync(WS* ws) {
 
     // Replay current settings so the new client's UI matches shared state.
     for (const auto& sync_msg : ControlHandler::get_connect_sync_messages()) {
-        ws->send(sync_msg, uWS::TEXT);
+        ws->send(sync_msg, uWS::TEXT, big_text(sync_msg));
     }
 }
 
@@ -854,7 +996,13 @@ void stream_download(uWS::HttpResponse<SSL>* res, const std::string& fullpath,
             size_t want = static_cast<size_t>(std::min<uintmax_t>(buf->size(), total - offset));
             file->read(buf->data(), static_cast<std::streamsize>(want));
             std::streamsize n = file->gcount();
-            if (n <= 0) return true;  // read error: stop
+            if (n <= 0) {
+                // read error, or the file got shorter: closed before the end
+                // (left open, the client waited for the rest for ever)
+                *aborted = true;
+                res->close();
+                return true;
+            }
             auto [ok, done] = res->tryEnd(std::string_view(buf->data(), static_cast<size_t>(n)), total);
             if (done) {
                 *aborted = true;   // (finished: a cancel later never touches the response - round 7)
@@ -959,19 +1107,28 @@ void om_send(Res* res, const offmap::Reply& r) {
 // GET /vendor/: the vendored libraries (no CSP here: a worker script runs
 // under its own response's CSP, and MapLibre's worker fetches the tiles)
 template <typename Res>
-void vendor_send(Res* res, const offmap::Reply& r) {
+void vendor_send(Res* res, const offmap::Reply& r, bool gzip_ok) {
     res->writeStatus(offmap::status_line(r.code));
     res->writeHeader("X-Content-Type-Options", "nosniff");
     res->writeHeader("Cross-Origin-Resource-Policy", "same-origin");
     if (r.code == 200 || r.code == 304) {
         res->writeHeader("Cache-Control", "no-cache");
-        res->writeHeader("ETag", r.etag);
+        res->writeHeader("Vary", "Accept-Encoding");
+        res->writeHeader("ETag", "W/" + r.etag);   // (weak: the same file, gzip'd or not)
     } else {
         res->writeHeader("Cache-Control", "no-store");
     }
     if (r.code == 304) { res->endWithoutBody(); return; }
     res->writeHeader("Content-Type", r.content_type.empty() ? std::string_view("text/plain; charset=utf-8")
                                                             : std::string_view(r.content_type));
+    if (r.code == 200 && r.body.size() > 4096 && r.content_type.compare(0, 6, "image/") != 0) {
+        if (const auto gz = gzcache::find(r.path, r.etag); gz && gzip_ok) {
+            res->writeHeader("Content-Encoding", "gzip")->end(*gz);
+            return;
+        } else if (!gz) {
+            gzcache::make(r.path, r.etag, r.body);
+        }
+    }
     res->end(r.body);
 }
 // the Host / Origin check, the X-Kraken-Offmap header and the token; false =
@@ -986,8 +1143,7 @@ bool om_allowed(Res* res, uWS::HttpRequest* req) {
         return false;
     }
     if (!request_allowed(req)) {
-        std::cerr << "[WS] Refused cross-origin / unknown-host request (Host: " << req->getHeader("host")
-                  << ", Origin: " << req->getHeader("origin") << ") - set KRAKEN_ALLOWED_HOSTS to allow a name" << std::endl;
+        log_refused(req);
         om_send(res, offmap::Reply{403, "request refused", "", false});
         return false;
     }
@@ -1135,7 +1291,8 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
         // 🗺 the vendored map libraries (web_vendor/, offline-maps.md 9.5 / 9.6): read per request like the page
         .get("/vendor/*", [](auto* res, auto* req) {
             if (!request_allowed(req)) { refuse_request(res, req); return; }
-            vendor_send(res, offmap::vendor_get(req->getUrl(), req->getHeader("if-none-match")));
+            vendor_send(res, offmap::vendor_get(req->getUrl(), req->getHeader("if-none-match")),
+                        gzcache::accepted(req->getHeader("accept-encoding")));
         })
         .get("/krakensdr.crt", [](auto* res, auto* req) { send_ca_certificate(res, req); })   // PR #5's page
         .get("/array_calculator.html", [](auto* res, auto* /*req*/) {
@@ -1229,8 +1386,12 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                 if (st->up) rec::upload_abort(st->up);
                 st->up = nullptr;
             });
+            // (as the map upload below: a slow phone link or a card busy for
+            // seconds doesn't end it)
+            if (loop) loop->defer([res, st]() { if (!st->aborted && st->up) up_idle(res); });
             res->onData([res, st](std::string_view chunk, bool last) {
                 if (!st->up) return;
+                if (!last) up_idle(res);
                 bool pause = false;
                 std::string e;
                 if (!rec::upload_data(st->up, chunk, &pause, &e)) {
@@ -1255,7 +1416,7 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                     res->pause();
                     rec::upload_on_drain(st->up, [res, st]() {
                         if (!loop) return;
-                        loop->defer([res, st]() { if (!st->aborted) res->resume(); });
+                        loop->defer([res, st]() { if (!st->aborted) { res->resume(); up_idle(res); } });
                     });
                 }
             });
@@ -1738,17 +1899,27 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
         .get("/app-icons/*", [](auto* res, auto* req) { send_app_icon(res, req); })
         .get("/apple-touch-icon.png", [](auto* res, auto* req) { send_app_icon(res, req); })
         .get("/apple-touch-icon-precomposed.png", [](auto* res, auto* req) { send_app_icon(res, req); })
-        .get("/*", [](auto* res, auto* /*req*/) {
-            string html_content = load_html_content();
+        .get("/*", [](auto* res, auto* req) {
             res->writeHeader("Content-Type", "text/html; charset=utf-8")
                ->writeHeader("Cache-Control", "no-cache, no-store, must-revalidate")
                ->writeHeader("Pragma", "no-cache")
                ->writeHeader("Expires", "0")
-               ->end(html_content);
+               ->writeHeader("Vary", "Accept-Encoding");
+            // gzip'd when this version of the file has been (gz_cache.hpp): 1.1 MB instead of 3.5
+            const string version = gzcache::version_of(HTML_FILE);
+            if (gzcache::accepted(req->getHeader("accept-encoding"))) {
+                if (const auto gz = gzcache::find(HTML_FILE, version)) {
+                    res->writeHeader("Content-Encoding", "gzip")->end(*gz);
+                    return;
+                }
+            }
+            string html_content = load_html_content();
+            res->end(html_content);
+            gzcache::make(HTML_FILE, version, std::move(html_content));
         }).ws<PerSocketData>("/*", {
         // permessage-deflate, used for the spectrum frames only (send(.., true)):
         // ~2x smaller there, ~0.1 ms each; audio (Opus) and the small JSON
-        // messages go uncompressed. Shared compressor = no context per socket
+        // messages go uncompressed (big_text). Shared compressor = no context per socket
         .compression = uWS::CompressOptions(uWS::SHARED_COMPRESSOR | uWS::SHARED_DECOMPRESSOR),
         // The largest real message is a scanner config (SCANNER_LOAD_CONFIG,
         // ~100 bytes per channel). uWS buffers a whole message before the
@@ -1877,6 +2048,10 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                 handle_sweep_full_z(ws, message.substr(13));
                 return;
             }
+            // WebRTC (docs/dev/webrtc.md; an older receiver ignores these)
+            if (message.starts_with("RTC_OFFER:")) { handle_rtc_offer(ws, message.substr(10)); return; }
+            if (message.starts_with("RTC_ON:")) { handle_rtc_on(ws, message.substr(7)); return; }
+            if (message.starts_with("RTC_OFF")) { rtc_drop(ws); return; }
             // NET_STATS:<1|0> - this connection's byte counters about once a
             // second (every mode; Linux; an older receiver ignores it)
             if (message.starts_with("NET_STATS:")) {
@@ -1891,7 +2066,7 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
                 ws->getUserData()->bin_doa = on;
                 if (on) g_bin_doa_sockets.insert(ws); else g_bin_doa_sockets.erase(ws);
                 bin_doa::set_viewers(static_cast<int>(g_bin_doa_sockets.size()));
-                ws->send(bin_doa::state_json(), uWS::TEXT);
+                ws->send(bin_doa::state_json(on), uWS::TEXT);
                 return;
             }
 
@@ -1923,6 +2098,7 @@ uWS::SSLApp WebSocketServer::create_ssl_app() {
             g_spec_sockets.erase(ws);
             if (g_sweep_sockets.erase(ws)) publish_sweep_views();
             g_net_sockets.erase(ws);
+            g_rtc_sockets.erase(ws);   // (its link closes with the socket's data)
             g_video_sockets.erase(ws);
             g_bh_pages.erase(ws);
             dig::set_video_wanted(!g_video_sockets.empty());
@@ -2028,6 +2204,7 @@ void WebSocketServer::web_server_main() {
     verify_ssl_certificates();
     
     try {
+        gzcache::make(HTML_FILE, gzcache::version_of(HTML_FILE), load_html_content());   // (ready for the first browser)
         auto ssl_app = create_ssl_app();
         
         // Exclusive port: uWS defaults to SO_REUSEPORT, which lets a second
@@ -2058,13 +2235,15 @@ void WebSocketServer::web_server_main() {
                 sweep::z_set_wake([] {
                     if (loop && !g_z_wake_posted.exchange(true)) loop->defer([] { pump_full_waiting(); });
                 });
-                struct us_loop_t* native_loop = (struct us_loop_t*)loop;
+                struct us_loop_t* native_loop = (struct us_loop_t*)uWS::Loop::get();
                 broadcast_timer = us_create_timer(native_loop, 0, 0);
                 audio_timer = us_create_timer(native_loop, 0, 0);
                 doa_timer = us_create_timer(native_loop, 0, 0);
                 
                 us_timer_set(broadcast_timer, [](struct us_timer_t* /*timer*/) {
                     net_stats_tick();   // NET_STATS (every mode)
+                    static unsigned beats = 0;
+                    if (++beats % 10 == 0) for (ClientWS* ws : g_rtc_sockets) ws->getUserData()->rtc->beat();
                     // the sweep state again when heimdall's answer changed it (every
                     // page: the state is shared); the gain table heimdall applied is
                     // the one saved
@@ -2072,8 +2251,11 @@ void WebSocketServer::web_server_main() {
                     if (global_ssl_app && sweep::take_state_dirty()) WebSocketServer::broadcast_json_message(sweep::state_json());
                     // Sweep mode: the sweep frames only - no regular spectrum
                     // (nothing is FFT'd but the sweep's hops)
+                    // load saving: 20 frames a second to the pages, or 10, 5, 3
+                    static unsigned frame = 0;
+                    const bool draw = frame++ % loadguard::pick(1u, 2u, 4u, 7u) == 0;
                     if (sweep_mode_enabled.load(std::memory_order_relaxed)) {
-                        if (global_ssl_app && !g_sweep_sockets.empty()) send_sweep_views();
+                        if (draw && global_ssl_app && !g_sweep_sockets.empty()) send_sweep_views();
                         return;
                     }
                     release_full_sets();
@@ -2083,9 +2265,10 @@ void WebSocketServer::web_server_main() {
                         // the snapshot every tick: the views and the AI
                         // assistant's tools read it
                         SpectrumSnapshot& snap = MessageBuilders::spectrum_snapshot();
-                        const bool legacy = global_ssl_app->numSubscribers(TOPIC_FFT) > 0;
+                        const bool legacy = draw && global_ssl_app->numSubscribers(TOPIC_FFT) > 0;
                         auto message = MessageBuilders::build_fft_message(&snap, legacy);
                         MessageBuilders::note_spectrum();
+                        if (!draw) return;
                         if (legacy && !message.empty())
                             global_ssl_app->publish(TOPIC_FFT, message, uWS::BINARY, true);
 
@@ -2145,6 +2328,7 @@ void WebSocketServer::web_server_main() {
                         auto audio_message = MessageBuilders::build_audio_message();
                         if (!audio_message.empty()) {
                             global_ssl_app->publish(TOPIC_AUDIO, audio_message, uWS::BINARY, false);
+                            rtc_each(SUB_AUDIO, audio_message);
                         }
                     }
                 }, audio_timer_ms, audio_timer_ms);
@@ -2154,6 +2338,7 @@ void WebSocketServer::web_server_main() {
                         auto doa_message = MessageBuilders::build_multi_doa_message();
                         if (!doa_message.empty()) {
                             global_ssl_app->publish(TOPIC_DOA, doa_message, uWS::BINARY, false);
+                            rtc_each(SUB_DOA, doa_message);
                         }
                     }
                 }, 200, 200);
@@ -2163,17 +2348,17 @@ void WebSocketServer::web_server_main() {
                 us_timer_set(digital_timer, [](struct us_timer_t* /*timer*/) {
                     if (!global_ssl_app || !decimator_manager.anyDigitalActive()) return;
                     auto msg = MessageBuilders::build_digital_message();
-                    if (!msg.empty()) global_ssl_app->publish(TOPIC_CTL, msg, uWS::TEXT, false);
+                    if (!msg.empty()) global_ssl_app->publish(TOPIC_CTL, msg, uWS::TEXT, big_text(msg));
                 }, 250, 250);
 
                 // 🗺 Map: decoder map points + station location - 1 Hz
                 struct us_timer_t* map_timer = us_create_timer(native_loop, 0, 0);
                 us_timer_set(map_timer, [](struct us_timer_t* /*timer*/) {
                     if (!global_ssl_app) return;
-                    global_ssl_app->publish(TOPIC_CTL, MessageBuilders::build_map_message(), uWS::TEXT, false);
+                    { const string m = MessageBuilders::build_map_message(); global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, big_text(m)); }
                     // incidents for the decoder tabs, when they changed
                     const std::string inc = MessageBuilders::build_incidents_message();
-                    if (!inc.empty()) global_ssl_app->publish(TOPIC_CTL, inc, uWS::TEXT, false);
+                    if (!inc.empty()) global_ssl_app->publish(TOPIC_CTL, inc, uWS::TEXT, big_text(inc));
                 }, 1000, 1000);
 
                 // 🗺 Map, mobile DF: live lobes 2 Hz + changed heat maps
@@ -2181,7 +2366,7 @@ void WebSocketServer::web_server_main() {
                 us_timer_set(rdf_timer, [](struct us_timer_t* /*timer*/) {
                     if (!global_ssl_app || global_ssl_app->numSubscribers(TOPIC_CTL) == 0) return;
                     global_ssl_app->publish(TOPIC_CTL, rdfmap::status_message(), uWS::TEXT, false);
-                    for (const auto& m : rdfmap::grid_messages()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, false);
+                    for (const auto& m : rdfmap::grid_messages()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, big_text(m));
                 }, 500, 500);
 
                 // Bearing history: the live waterfall's frames to the pages
@@ -2201,7 +2386,7 @@ void WebSocketServer::web_server_main() {
                     if (bhist::take_files_changed()) ControlHandler::handle_websocket_message("LOG_LIST");
                     // the archives' list changed (a rotation, a deletion): every page gets it again
                     if (bhist::take_arch_changed() && global_ssl_app->numSubscribers(TOPIC_CTL) > 0)
-                        global_ssl_app->publish(TOPIC_CTL, bhist::arch_list_message(), uWS::TEXT, false);
+                        { const string m = bhist::arch_list_message(); global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, big_text(m)); }
                 }, 200, 200);
 
                 // ✈ Array calibration (packets collected, the latest fit) - every 2 s
@@ -2224,12 +2409,12 @@ void WebSocketServer::web_server_main() {
                     std::string fresh, live;
                     v2t::take_pushes(&fresh, &live);   // (one lock: a final with its row's removal)
                     if (global_ssl_app->numSubscribers(TOPIC_CTL) == 0) return;
-                    if (!fresh.empty()) global_ssl_app->publish(TOPIC_CTL, fresh, uWS::TEXT, false);
-                    if (!live.empty()) global_ssl_app->publish(TOPIC_CTL, live, uWS::TEXT, false);
+                    if (!fresh.empty()) global_ssl_app->publish(TOPIC_CTL, fresh, uWS::TEXT, big_text(fresh));
+                    if (!live.empty()) global_ssl_app->publish(TOPIC_CTL, live, uWS::TEXT, big_text(live));
                     if (tick++ % 4) return;
                     std::string st = v2t::status_message();
                     if (st != last_status) {
-                        global_ssl_app->publish(TOPIC_CTL, st, uWS::TEXT, false);
+                        global_ssl_app->publish(TOPIC_CTL, st, uWS::TEXT, big_text(st));
                         last_status = std::move(st);
                     }
                 }, 250, 250);
@@ -2240,7 +2425,7 @@ void WebSocketServer::web_server_main() {
                 us_timer_set(pb_timer, [](struct us_timer_t* /*timer*/) {
                     if (!global_ssl_app) return;
                     const std::string m = playback::tick_message();
-                    if (!m.empty()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, false);
+                    if (!m.empty()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, big_text(m));
                 }, 1000, 1000);
 
                 // 📼 Recorder: status when it changed / every second while
@@ -2248,9 +2433,9 @@ void WebSocketServer::web_server_main() {
                 struct us_timer_t* rec_timer = us_create_timer(native_loop, 0, 0);
                 us_timer_set(rec_timer, [](struct us_timer_t* /*timer*/) {
                     if (!global_ssl_app) return;
-                    for (const auto& m : rec::tick_messages()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, false);
+                    for (const auto& m : rec::tick_messages()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, big_text(m));
                     // Send IQ to KrakenRF: a finished recording on to its upload, the progress
-                    for (const auto& m : submit::tick_messages()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, false);
+                    for (const auto& m : submit::tick_messages()) global_ssl_app->publish(TOPIC_CTL, m, uWS::TEXT, big_text(m));
                 }, 1000, 1000);
 
                 // Trunk following: the state machine (grants -> voice VFOs), its
@@ -2271,7 +2456,7 @@ void WebSocketServer::web_server_main() {
                     sweep_pending_auth();
                     if (global_ssl_app) {
                         auto status_message = MessageBuilders::build_system_status_message();
-                        global_ssl_app->publish(TOPIC_CTL, status_message, uWS::TEXT, false);
+                        global_ssl_app->publish(TOPIC_CTL, status_message, uWS::TEXT, big_text(status_message));
                     }
                 }, 500, 500);
 
@@ -2321,7 +2506,7 @@ void WebSocketServer::broadcast_json_message(const string& json) {
     string json_copy = json;
     loop->defer([json_copy = std::move(json_copy)]() {
         if (global_ssl_app) {
-            global_ssl_app->publish(TOPIC_CTL, json_copy, uWS::TEXT, false);
+            global_ssl_app->publish(TOPIC_CTL, json_copy, uWS::TEXT, big_text(json_copy));
         }
     });
 }
@@ -2334,7 +2519,7 @@ void WebSocketServer::send_to_page(uint64_t page, std::string json) {
     loop->defer([page, json = std::move(json)]() {
         auto it = g_page_by_serial.find(page);
         if (it == g_page_by_serial.end() || it->second->getUserData()->page_serial != page) return;
-        it->second->send(json, uWS::TEXT);
+        it->second->send(json, uWS::TEXT, big_text(json));
     });
 }
 
@@ -2354,7 +2539,7 @@ void WebSocketServer::publish_video(string msg) {
         for (ClientWS* ws : g_video_sockets) {
             PerSocketData* ud = ws->getUserData();
             if (!(ud->sub_mask & SUB_VIDEO) || ws->getBufferedAmount() > VIDEO_MAX_BUFFERED) continue;
-            ws->send(msg, uWS::BINARY, compress);
+            send_live(ws, msg, compress, rtclink::VIDEO);
         }
     });
 }

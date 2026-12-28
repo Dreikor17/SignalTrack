@@ -93,10 +93,12 @@ kraken_doa.html "BEARING SPECTRUM":**
   assembly), Hamming window (as the spectrum), pffft per antenna, DC-centred
   bins like the spectrum. Per bin the snapshot (its M antennas) is
   normalised to power w (the block's weight), then the M x M cross-spectra
-  x_a conj(x_b) are added to running sums kept as M^2 float rows of nb
-  (structure of arrays: M diagonals, then re / im of each pair a < b; the
-  loop runs over 512-bin chunks so the FFT outputs stay in L1 and
-  vectorises); the bin's raw power goes to a `pow` row
+  x_a conj(x_b) are added to running sums (`cross_spectra.hpp`: chunks of
+  64 bins, each with its M diagonals, re / im of each pair a < b and the
+  bins' raw power). Up to 4 blocks wait and go in as one pass over the
+  sums, which at 8192 bins (0.8 MB) are larger than the caches a Pi 4 has
+  left for them; the scaling of a snapshot joins the next pass. Same sums
+  as block by block (`tools/cross_spectra_test.cpp`)
 - The average: exponential, time constant tau = the spectrum trace's (one
   FFT per packet, weight averaging_alpha: 45 ms at the default 0.15) within
   0.03 - 2 s. No pass over the sums per block: a block's weight is
@@ -174,8 +176,10 @@ kraken_doa.html "BEARING SPECTRUM":**
   `BIN_DOA_VIEW:0|1`: transport-level like `FFT_VIEW` (websocket_server.cpp,
   per connection, never reaches the control handler): this page takes type
   9; answered with the state. The page sends it on every connect (resent
-  every 3 s until the state comes - nothing passes before AUTH; after 5 tries
-  it says the receiver is older). An older page never sends it and never gets
+  every 3 s until the answer, `"view":true`, comes - nothing passes before
+  AUTH; 5 tries, then without any state it says the receiver is older). Until
+  2026-12-25 any state ended the asking: one broadcast in the 0.9 s before the
+  first try left the page without colours until a reload). An older page never sends it and never gets
   a type 9 frame or the state (it ignores the `BIN_DOA` sync_cmd); an older
   receiver echoes both commands as sync_cmd and sends nothing else - the page
   shows "This receiver can't colour by DoA"
@@ -372,3 +376,12 @@ CW burst +600 kHz 200 deg once a second (amp 15). Clients: scratch wsc.py
   full coverage expected on a Pi 5, possibly 60-100 % on a Pi 4 (`coverage`
   shows it). Levers: `MAX_FFT` 4096 (12 % cheaper, the sums 0.4 MB - in the
   Pi 4's 1 MB L2 - at 586 Hz resolution) or a lower `CPU_SHARE`
+- Chunks and four blocks a pass (2026-12-25, i7-11800H): the sums 61 -> 42
+  us per block at 8192 bins with cold caches; the live worker 14.3 -> 13.0 %
+  of a core (three pairs, old and new receiver side by side - one after the
+  other the clock hides it). On the Pis (2026-12-26, 5 runs of 10 s, load saving
+  off, one narrow FM VFO beside it): coverage 20 - 29 -> 30 - 40 % on a Pi 5 that
+  also ran a second receiver, for 53 -> 56 % of a core (kraken_doa in all);
+  Pi 4 83 -> 86 %, coverage 37 - 46 % (the old one's: 30 - 32 % in the two runs
+  that reported it). Compare builds with `LOAD_SAVE` set in both: at level 3
+  this is paused, which looked like 24 points saved

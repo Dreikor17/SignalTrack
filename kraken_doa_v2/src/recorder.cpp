@@ -56,6 +56,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <sys/stat.h>
 #include <thread>
@@ -250,11 +251,14 @@ struct CapInfo {
 
 struct Chunk {
     std::unique_ptr<uint8_t[]> buf;   // channel-major
+    uint64_t room = 0;                // bytes buf holds
     uint32_t n = 0;                   // samples per channel
     bool cap = false;                 // a capture segment starts here
     CapInfo ci;
     uint64_t gap = 0;                 // samples not recorded just before it
 };
+
+constexpr size_t MAX_SPARE = 32;      // written chunks kept (5 MB): an SD card takes them in bursts
 
 struct Seg {
     uint64_t start = 0, global = 0;
@@ -304,6 +308,7 @@ struct IqSession {
     std::mutex qmu;
     std::condition_variable qcv;
     std::deque<Chunk> q;
+    std::vector<Chunk> spare;         // written chunks whose memory the next ones take
     uint64_t queued = 0;
     bool stop_req = false;
     std::string reason;
@@ -340,6 +345,22 @@ struct IqSession {
     bool stopping() {
         std::lock_guard<std::mutex> lk(qmu);
         return stop_req;
+    }
+    // producer: room for a chunk (OLD bytes in it), a written one's when there is
+    // one: a fresh 160 KB block for every packet costs ~40 page faults each
+    // (main.cpp, M_MMAP_THRESHOLD)
+    void make_room(Chunk& c, uint64_t bytes) {
+        {
+            std::lock_guard<std::mutex> lk(qmu);
+            if (!spare.empty()) {
+                c.buf = std::move(spare.back().buf);
+                c.room = spare.back().room;
+                spare.pop_back();
+            }
+        }
+        if (c.room >= bytes) return;
+        c.buf.reset(new uint8_t[bytes]);
+        c.room = bytes;
     }
     // producer: queue a chunk; false = stopped (or the buffer is full: stops)
     bool push(Chunk&& c, uint64_t bytes) {
@@ -699,6 +720,7 @@ void writer_main(std::shared_ptr<IqSession> sp) {
                 std::lock_guard<std::mutex> lk(s.qmu);
                 s.queued -= std::min<uint64_t>(s.queued, per * static_cast<uint64_t>(s.M));
                 s.a_queued.store(s.queued, std::memory_order_relaxed);
+                if (s.spare.size() < MAX_SPARE) s.spare.push_back(std::move(c));
             }
         }
         const int64_t t = mono_ms();
@@ -1481,10 +1503,33 @@ void changed() { bump(); }
 
 }  // namespace detail
 
+namespace {
+std::set<std::string> g_up_parts;   // the running uploads' temporary files (g_mu)
+
+// Temporary files of uploads that a crash or a power cut ended: nothing else
+// removes them and the list doesn't show them (g_mu held). One of another
+// receiver on the same folder is written to all the time, so it is left alone
+void sweep_uploads_locked(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    const time_t now = time(nullptr);
+    while (dirent* e = readdir(d)) {
+        const std::string n = e->d_name, p = dir + "/" + n;
+        struct stat st{};
+        if (n.rfind(".upload-", 0) != 0 || !ends_with(n, ".sigmf") || g_up_parts.count(p) || stat(p.c_str(), &st) != 0 ||
+            !S_ISREG(st.st_mode) || (st.st_mtime <= now && now - st.st_mtime < 600))
+            continue;
+        if (unlink(p.c_str()) == 0) std::cout << "Recorder: removed an unfinished upload (" << st.st_size / 1000000 << " MB)" << std::endl;
+    }
+    closedir(d);
+}
+}  // namespace
+
 // --- public ------------------------------------------------------------------------
 void start() {
     std::lock_guard<std::mutex> lk(g_mu);
     std::cout << "Recordings folder: " << dir_abs_locked() << std::endl;
+    sweep_uploads_locked(dir_abs_locked());
 }
 
 void stop() {
@@ -1963,7 +2008,7 @@ void on_packet(const uint8_t* iq, uint32_t channels, uint32_t samples, const Pac
     }
     Chunk c;
     const uint64_t per = static_cast<uint64_t>(n) * 2;
-    c.buf.reset(new uint8_t[per * static_cast<uint64_t>(s.M)]);
+    s.make_room(c, per * static_cast<uint64_t>(s.M));
     for (int k = 0; k < s.M; k++)
         memcpy(c.buf.get() + per * static_cast<uint64_t>(k), iq + static_cast<size_t>(s.ants[static_cast<size_t>(k)]) * samples * 2, per);
     c.n = n;
@@ -2034,7 +2079,7 @@ void on_band_block(int vfo, uint64_t seq, uint32_t conn, const std::complex<floa
     (void)offset_hz;
     Chunk c;
     const uint64_t per = static_cast<uint64_t>(take) * 4;
-    c.buf.reset(new uint8_t[per * static_cast<uint64_t>(s.M)]);
+    s.make_room(c, per * static_cast<uint64_t>(s.M));
     const float mul = s.band_mul;   // the VFO's gain divided out: BAND_SCALE counts = the tuner's full scale
     for (int k = 0; k < s.M; k++) {
         auto* o = reinterpret_cast<int16_t*>(c.buf.get() + per * static_cast<uint64_t>(k));
@@ -2149,7 +2194,7 @@ bool download(const std::string& rel, Download* d, std::string* status, std::str
 
 // --- upload ----------------------------------------------------------------------
 struct Upload {
-    std::string name, part, final_path;
+    std::string dir, base, part;   // stored as <base>.sigmf, or <base>_2.sigmf ... when that is taken
     uint64_t length = 0, got = 0;
     int fd = -1;
     std::mutex mu;
@@ -2220,14 +2265,22 @@ void upload_main(Upload* u) {
         std::string err;
         if (!sigmf::open_recording(u->part, &r, &err)) msg = "not a usable SigMF archive: " + err;
     }
-    if (msg.empty()) {
-        // fs_replace = rename() as on Linux; on Windows it also waits out a
-        // virus scanner that still has the just-written file open
-        if (fs_replace(u->part.c_str(), u->final_path.c_str()) != 0) msg = std::string("can't rename: ") + strerror(errno);
-        else ok = true;
+    std::string name = u->base + ".sigmf";
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (msg.empty()) {
+            // (the free name is taken here, not when the upload began: another
+            // upload of the same name may have finished since)
+            name = unique_folder(u->dir, u->base) + ".sigmf";
+            // fs_replace = rename() as on Linux; on Windows it also waits out a
+            // virus scanner that still has the just-written file open
+            if (fs_replace(u->part.c_str(), (u->dir + "/" + name).c_str()) != 0) msg = std::string("can't rename: ") + strerror(errno);
+            else ok = true;
+        }
+        if (!ok) unlink(u->part.c_str());
+        g_up_parts.erase(u->part);
     }
-    if (!ok) unlink(u->part.c_str());
-    std::cout << "Recorder: upload " << u->name << (ok ? " stored" : " failed: " + msg) << std::endl;
+    std::cout << "Recorder: upload " << name << (ok ? " stored" : " failed: " + msg) << std::endl;
     if (ok) bump_list();
     auto done = std::move(u->done);
     const bool aborted = u->abort;
@@ -2256,9 +2309,10 @@ Upload* upload_begin(const std::string& filename, uint64_t length, std::string* 
         *err = "can't create the folder " + dir;
         return nullptr;
     }
+    sweep_uploads_locked(dir);
     uint64_t fr = 0, tot = 0;
     diskutil::disk_space(dir, &fr, &tot);
-    if (length + reserve_for(tot) > fr) {
+    if (length > fr || length + reserve_for(tot) > fr) {
         *status = "507 Insufficient Storage";
         *err = "not enough free space (" + fmt(fr / 1e9, 2) + " GB free, keeping " + fmt(reserve_for(tot) / 1e9, 2) + " GB)";
         return nullptr;
@@ -2268,12 +2322,11 @@ Upload* upload_begin(const std::string& filename, uint64_t length, std::string* 
         *err = "the drive is FAT32: a file can't reach 4 GB";
         return nullptr;
     }
-    std::string base = filename.substr(0, filename.size() - 6);
-    const std::string name = unique_folder(dir, base);
+    static unsigned serial = 0;   // (g_mu: two uploads can begin in one millisecond)
     auto* u = new Upload;
-    u->name = name + ".sigmf";
-    u->final_path = dir + "/" + u->name;
-    u->part = dir + "/.upload-" + std::to_string(detail::now_ms()) + "-" + u->name;   // still ends in .sigmf
+    u->dir = dir;
+    u->base = filename.substr(0, filename.size() - 6);
+    u->part = dir + "/.upload-" + std::to_string(detail::now_ms()) + "-" + std::to_string(++serial) + "-" + filename;   // still ends in .sigmf
     u->length = length;
     u->fd = ::open(u->part.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (u->fd < 0) {
@@ -2282,8 +2335,9 @@ Upload* upload_begin(const std::string& filename, uint64_t length, std::string* 
         delete u;
         return nullptr;
     }
+    g_up_parts.insert(u->part);
     u->th = std::thread(upload_main, u);
-    std::cout << "Recorder: receiving " << u->name << " (" << length / 1000000 << " MB)" << std::endl;
+    std::cout << "Recorder: receiving " << filename << " (" << length / 1000000 << " MB)" << std::endl;
     return u;
 }
 

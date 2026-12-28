@@ -51,8 +51,9 @@ struct SetConversionState {
     bool eq_active = false;
     // samples a channel is converted in at a time (CONVERT_BLOCK; 0 = the whole set)
     int block = 0;
-    // the published per-bin design (PerBinCalibration::generation)
+    // the published per-bin design (PerBinCalibration::generation) and its taps
     uint32_t eq_generation = 0;
+    PerBinCalibration::Taps eq_taps{};
     // the downstream flush epoch the set was dequeued under: a channel's lag
     // FIR tail from before a flush is not this stream's past (frac_tail_epoch)
     uint32_t epoch = 0;
@@ -68,6 +69,11 @@ void samples_to_complex_with_compensation(const uint8_t* samples, int count, int
 void sample_processor(const std::vector<std::unique_ptr<SDRDevice>>& devices);
 
 // L2-raw -> convert/compensate -> broadcast -> L2 (heavy DSP stage).
+// The samples wait too long somewhere in heimdall (config.h BEHIND_*)
+bool pipeline_behind();
+// times the conversion was raised to realtime priority to catch up
+extern std::atomic<uint64_t> convert_boosts;
+
 void conversion_worker(const std::vector<std::unique_ptr<SDRDevice>>& devices,
                        TcpDataServer* tcp_data_server = nullptr,
                        RtlTcpServer* rtl_tcp_server = nullptr);

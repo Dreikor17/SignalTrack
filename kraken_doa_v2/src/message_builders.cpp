@@ -1,4 +1,5 @@
 #include "wb_board.hpp"
+#include "load_guard.hpp"
 #include "app_version.hpp"
 #include "antenna_bias.hpp"
 #include "cert_status.hpp"
@@ -790,6 +791,9 @@ string MessageBuilders::build_system_status_message() {
     json << host_log_json_fields();
     json << "}";
 
+    // load saving (load_guard.hpp): on, its level and why
+    json << ",\"load\":" << loadguard::state_json();
+
     // Include GPS status (from gpsd). Field names lat/lon/heading/speed/timestamp
     // are part of the API contract for downstream consumers.
     GpsFix gps = gps_client.get();
@@ -911,6 +915,9 @@ bool MessageBuilders::beamformed_spectrum(int decimator_id, BeamformedSpectrum& 
             return false;
         }
         out.db = bf.averaged;
+        // Normalize to noise floor = 0dB, the squelch's
+        const float noise_floor = FFTProcessor::beam_floor_db(bf);
+        for (float& mag : out.db) mag -= noise_floor;
     }
 
     out.id = static_cast<uint32_t>(decimator_id);
@@ -921,20 +928,6 @@ bool MessageBuilders::beamformed_spectrum(int decimator_id, BeamformedSpectrum& 
     auto stats = inst->beamformer->getStats();
     out.steering_deg = stats.current_steering_angle;
     out.snr_boost_db = stats.estimated_snr_improvement_db;
-
-    // Normalize beamformed FFT to noise floor = 0dB
-    // Note: can't use FFTProcessor::calculate_noise_floor() here because it
-    // checks against current_fft_size which is the main FFT size, not the beamformed slice size.
-    {
-        static thread_local vector<float> bf_sorted;
-        bf_sorted = out.db;
-        size_t p10 = bf_sorted.size() / 10;
-        std::nth_element(bf_sorted.begin(), bf_sorted.begin() + p10, bf_sorted.end());
-        float noise_floor = bf_sorted[p10];
-        for (float& mag : out.db) {
-            mag -= noise_floor;
-        }
-    }
     return true;
 }
 

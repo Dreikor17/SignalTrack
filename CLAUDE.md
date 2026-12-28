@@ -23,6 +23,7 @@ disagree with the code, the code wins.
 | Long-form suite overview | `docs/dev/suite-reference.md` |
 | Version indicator; station identity (both apps) | `docs/dev/version.md`, `docs/dev/station-identity.md` |
 | 8091 data / 8092 control wire protocols | `gr-krakensdr_v2/docs/heimdall_v2_data_protocol.md`, `..._control_protocol.md` |
+| Regression tests: running them, writing a suite, the other systems' builds | `tests/README.md` |
 | User docs | `README.md`, `DOCKER.md`, `WINDOWS.md` |
 
 ## Layout
@@ -37,6 +38,7 @@ gr-krakensdr_v2/  GNU Radio source for heimdall's stream
 librtlsdr/        krakenrf/librtlsdr checkout (gitignored; built by make / install.sh)
 windows/          MSYS2 setup, build.sh, package.sh, krakensdr.cpp (the launcher)
 pi-image/         SD card image for the Pi 4 / 5 (pi-gen stage)
+tests/            regression tests (tests/run.py); tests/rig = heimdall on simulated dongles
 docker/ scripts/ .githooks/ .github/   install.sh run.sh Dockerfile docker-compose.yml
 ```
 
@@ -72,10 +74,10 @@ build_windows.bat   run.bat   windows/package.sh
 | Port | App | Use |
 |---|---|---|
 | 8070 | heimdall | web UI (HTTP + WebSocket) |
-| 8091 | heimdall | multi-channel IQ; header carries channel count, frequency, phase state |
+| 8091 | heimdall | multi-channel IQ; header carries channel count, frequency, phase state (a kraken_doa on the same machine gets the samples through shared memory, `KRAKEN_IQ_SHM=0` = off) |
 | 8092 | heimdall | JSON control; no auth, hangs up on HTTP requests |
 | 1234 | heimdall | RTL-TCP read-only tap (busy port not fatal) |
-| 8080 | kraken_doa | web UI (HTTPS + WSS) |
+| 8080 | kraken_doa | web UI (HTTPS + WSS); UDP: WebRTC, for pages set to it |
 | 8081 | kraken_doa | plain-HTTP DoA page for the Android app |
 | 8079 | kraken_doa | AI assistant's MCP server, 127.0.0.1, bearer token per run |
 | 8021 | kraken_doa | optional local web-mapper broadcast |
@@ -121,7 +123,7 @@ loop thread only; from other threads post with `loop->defer`.
 **8091 phase-state field**: low byte = calibration state; flags above it
 (0x100 KerberosSDR manual, 0x200 calibration stale, 0x400 wideband scan,
 0x800 independent, 0x1000 generic RTL-SDRs, 0x2000 sweep - sent with 0x800,
-0x4000 manual calibration mode - never with 0x100); bits 16-31 = whole sets
+0x4000 manual calibration mode - never with 0x100, 0x8000 heimdall is behind); bits 16-31 = whole sets
 missing right before this packet (L2-raw drops, flushes, a slow client; told
 once). Every consumer masks the low byte.
 
@@ -178,7 +180,7 @@ once). Every consumer masks the low byte.
   `win/posix_compat.h` / `mac/posix_compat.h` are force-included and define
   POSIX names only with their Linux meaning.
 - Keep shared copies identical in both apps: `host_check.hpp`,
-  `log_sanitize.hpp`, `net_compat.hpp`, `platform.*`, `fs_compat.*`,
+  `log_sanitize.hpp`, `net_compat.hpp`, `platform.*`, `fs_compat.*`, `iq_shm.*`,
   `version_info.*`, `win/`, `mac/`, `external/pffft/`. Also keep equal:
   `UWS_COMMIT` (both Makefiles + Dockerfile); `WB_*` constants;
   `src/rdf_engine.cpp` and its JS port in kraken_doa.html
@@ -229,7 +231,7 @@ once). Every consumer masks the low byte.
   app's `THIRD_PARTY_NOTICES.md`; a compiled-in dependency also goes into
   `scripts/collect-licenses.sh`.
 - `heimdall_v2/`, `gr-krakensdr_v2/`: GPL-3.0-or-later. `plugins/sdk/`,
-  `win/`, root scripts, `docker/`, `windows/`, `pi-image/`, `scripts/`, `.githooks/`,
+  `win/`, root scripts, `docker/`, `windows/`, `pi-image/`, `scripts/`, `tests/`, `.githooks/`,
   `.github/`: MIT. `kraken_doa_v2/web_vendor/`: third-party files, each
   under its own licence (and everything bundled in them: rows + texts in
   `THIRD_PARTY_NOTICES.md`).
@@ -246,6 +248,13 @@ once). Every consumer masks the low byte.
   `*.exe` / `*.dll`.
 - Voice codecs (ETSI TETRA, AMBE / mbelib, libfdk-aac) are never committed
   or packaged. Codec 2 (LGPL) is dlopened from the distro package.
+
+### Testing
+- `tests/run.py` (quick, ~2 min) after a change; `tests/run.py full` (every
+  decoder signal, both apps end to end, the page) before a merge;
+  `tests/run.py final`, last, also makes the Windows, macOS, Raspberry Pi and
+  Arch builds on this PC (`tests/crossbuild/setup.sh` once). A fixed bug gets
+  a check that failed before the fix. No suite covers real dongles.
 
 ### Testing run.sh
 - A copy of run.sh still stops the live stack (tmux session `krakensdr`,
@@ -277,6 +286,7 @@ once). Every consumer masks the low byte.
   gr-krakensdr_v2.
 - **liquid-dsp**: v1.7.0 from source (`kraken_doa_v2/liquid.mk`, static,
   no FFTW / libfec).
+- **libdatachannel** (WebRTC): v0.24.9 from source (`kraken_doa_v2/rtc.mk`, static).
 - **System**: libusb-1.0, cmake, Eigen3, OpenSSL, Opus, zlib, SQLite,
   pkg-config, a C++20 compiler (`make deps` / install.sh).
 

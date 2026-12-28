@@ -59,16 +59,14 @@ def cmdline(pid):
         return ''
 
 
-def listener_pid(port):
-    """the pid listening on a TCP port (ss), or None"""
+def listener_pids(port):
+    """the pids holding a listening TCP port (ss): more than one while a child the server has just started
+    still shares its sockets (until its exec), and the child can come first"""
     try:
         out = subprocess.run(['ss', '-tnlpH', 'sport = :%d' % port], capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    i = out.find('pid=')
-    if i < 0:
-        return None
-    return int(out[i + 4:].split(',')[0])
+        return []
+    return [int(x.split(',')[0]) for x in out.split('pid=')[1:]]
 
 
 def reserve_block(scratch, base=None):
@@ -222,16 +220,27 @@ class Stack:
                 'KRAKEN_DOA_VERBOSE_LOG': '1', 'KRAKEN_DOA_NO_TUI': '1',
             })
             env.update(self.env)
-            rx_log = open(os.path.join(run, 'rx.log'), 'ab')
-            p = subprocess.Popen([exe_link] + self.args, stdin=subprocess.DEVNULL, stdout=rx_log, stderr=rx_log,
-                                 start_new_session=True, cwd=cwd, env=env)
-            pids['receiver'] = p.pid
-            self._save(base, pids)
-            self._wait_listen(p, [ports['web']], sec, 'receiver', os.path.join(run, 'rx.log'))
+            self._rx = ([exe_link] + self.args, cwd, env)
+            self._run_receiver(sec)
         except Exception:
             self.stop()
             raise
         return self
+
+    def _run_receiver(self, sec):
+        cmd, cwd, env = self._rx
+        log = os.path.join(self.scratch, 'run', 'rx.log')
+        with open(log, 'ab') as f:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True, cwd=cwd, env=env)
+        self.state['pids']['receiver'] = p.pid
+        self._save(self.state['base'], self.state['pids'])
+        self._wait_listen(p, [self.state['ports']['web']], sec, 'receiver', log)
+
+    def restart_receiver(self, sec=60):
+        """the receiver alone stopped and started again in its folder: what it saved is there again"""
+        if not stop_pid(self.state['pids'].get('receiver'), self.name):
+            raise RuntimeError('the receiver does not stop')
+        self._run_receiver(sec)
 
     def _save(self, base, pids):
         with open(self.state_file, 'w') as f:
@@ -244,10 +253,10 @@ class Stack:
         while time.time() < end:
             if proc.poll() is not None:
                 raise RuntimeError('%s exited at once (%s): %s' % (what, proc.returncode, open(log, errors='replace').read()[-600:]))
-            got = [listener_pid(p) for p in ports]
-            if all(g == proc.pid for g in got):
+            got = [listener_pids(p) for p in ports]
+            if all(proc.pid in g for g in got):
                 return
-            if any(g and g != proc.pid for g in got):
+            if any(g and proc.pid not in g for g in got):
                 raise RuntimeError('%s: a port of %s is held by another process (%s)' % (what, ports, got))
             time.sleep(0.1)
         raise RuntimeError('%s not listening on %s after %d s' % (what, ports, sec))
